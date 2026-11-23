@@ -25,10 +25,7 @@ def show_table(container, df):
         container.dataframe(view, use_container_width=True)
 
 
-password = st.text_input("أدخل كلمة المرور:", type="password")
-
-if password == "mjaleel":
-    st.success("✅ تم التحقق من كلمة المرور.")
+def names_section():
     st.subheader("📋 مطابقة الأسماء العامة")
 
     c1, c2, c3 = st.columns(3)
@@ -46,7 +43,7 @@ if password == "mjaleel":
             db2 = load_excel(file3.getvalue(), file3.name) if file3 else None
         except Exception as e:
             st.error(f"❌ تعذّرت قراءة أحد الملفات: {e}")
-            st.stop()
+            return
 
         two_db = db2 is not None
         st.markdown("---")
@@ -174,5 +171,96 @@ if password == "mjaleel":
                                file_name="نتائج_المطابقة.xlsx",
                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
+
+
+def duplicates_section():
+    st.subheader("🔁 استخراج المكررات")
+    st.caption("نفس التطبيع ونفس منطق المطابقة: أحمد/احمد، عبدالله/عبد الله، الكشيدة والتشكيل، "
+               "فرق النقاط وتبديل الحرفين، والاسم مع لقب زائد.")
+    mode = st.radio("نوع الفحص:", ["📄 ملف واحد (المكررات داخل الملف)",
+                                   "📄📄 ملفان (المشترك بينهما + المكررات داخل كل ملف)"],
+                    horizontal=True, key="dup_mode")
+    two = mode.startswith("📄📄")
+
+    c = st.columns(2)
+    f1 = c[0].file_uploader("📄 الملف الأول", type="xlsx", key="dup_file1")
+    f2 = c[1].file_uploader("📄 الملف الثاني", type="xlsx", key="dup_file2") if two else None
+    if not f1 or (two and not f2):
+        return
+    try:
+        d1 = load_excel(f1.getvalue(), f1.name)
+        d2 = load_excel(f2.getvalue(), f2.name) if two else None
+    except Exception as e:
+        st.error(f"❌ تعذّرت قراءة أحد الملفات: {e}")
+        return
+
+    st.markdown("---")
+    if two:
+        l1, l2 = st.columns(2)
+        label1 = l1.text_input("اسم الملف الأول:", "الملف الأول", key="dup_l1").strip() or "الملف الأول"
+        label2 = l2.text_input("اسم الملف الثاني:", "الملف الثاني", key="dup_l2").strip() or "الملف الثاني"
+        if label1 == label2:
+            label2 += " 2"
+    c = st.columns(2)
+    col1 = c[0].selectbox("🔹 عمود الاسم في الملف الأول:", d1.columns.tolist(), key="dup_col1")
+    col2 = c[1].selectbox("🔹 عمود الاسم في الملف الثاني:", d2.columns.tolist(),
+                          key="dup_col2") if two else None
+    check_near = st.checkbox("≈ البحث عن الأسماء المتشابهة أيضاً (أبطأ في الملفات الكبيرة)",
+                             value=True, key="dup_near")
+
+    sig = (mode, f1.file_id, f2.file_id if f2 else None, col1, col2, check_near,
+           (label1, label2) if two else None)
+
+    if st.button("🚀 استخراج المكررات", key="dup_btn"):
+        bar = st.progress(0.0, text="جاري الفحص...")
+
+        def cb(done, total):
+            bar.progress(min(done / max(total, 1), 1.0), text=f"جاري الفحص... {done:,} / {total:,}")
+
+        try:
+            if two:
+                sheets, stats = mc.compare_files(d1, d2, col1, col2, label1, label2, check_near, cb)
+            else:
+                sheets, stats = mc.duplicates_report(d1, col1, check_near, cb)
+            bar.progress(1.0, text="جاري تجهيز ملف الإكسل...")
+            xls = mc.to_excel_sheets(sheets).getvalue()
+            st.session_state["dup_result"] = dict(sheets=sheets, stats=stats, xls=xls, sig=sig)
+            bar.empty()
+        except Exception as e:
+            bar.empty()
+            st.session_state.pop("dup_result", None)
+            st.error(f"❌ حدث خطأ أثناء الفحص: {e}")
+
+    r = st.session_state.get("dup_result")
+    if r and r["sig"] != sig:
+        st.info("ℹ️ تغيّرت الإعدادات أو الملفات - اضغط «استخراج المكررات» لإعادة الفحص.")
+        r = None
+    if not r:
+        return
+
+    st.success("✅ تم الفحص بنجاح!")
+    items = list(r["stats"].items())
+    for i in range(0, len(items), 5):
+        for col, (k, v) in zip(st.columns(5), items[i:i + 5]):
+            col.metric(k, f"{v:,}")
+    st.markdown("💡 **ألوان الإكسل:** 🟠 مكرر تام / تحقق يدوي &nbsp; 🔵 مشابه أو مرشح قريب &nbsp; "
+                "🟢 موجود في الاثنين &nbsp; 🔴 غير موجود &nbsp; 🟡 زوج متشابه")
+    tabs = st.tabs([f"{name} ({len(df):,})" for name, df, _, _ in r["sheets"]])
+    for t, (_, df, _, _) in zip(tabs, r["sheets"]):
+        show_table(t, df)
+    st.download_button("⬇️ تحميل النتائج", r["xls"], file_name="المكررات.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       key="dup_download")
+
+
+password = st.text_input("أدخل كلمة المرور:", type="password")
+
+if password == "mjaleel":
+    st.success("✅ تم التحقق من كلمة المرور.")
+    tab_match, tab_dup = st.tabs(["📋 مطابقة الأسماء", "🔁 استخراج المكررات"])
+    with tab_match:
+        names_section()
+    with tab_dup:
+        duplicates_section()
 elif password:
     st.error("❌ كلمة المرور غير صحيحة.")
