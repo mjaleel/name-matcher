@@ -770,3 +770,317 @@ def summary(results, dual, two_db):
         s["🟣 القاعدتين"] = int(conflict.sum())
     s["❌ غير متطابق"] = int(notes.str.contains("❌", regex=False).sum())
     return s
+
+# ============ استخراج المكررات (ملف واحد أو ملفان) ============
+# نفس التطبيع ونفس منطق المطابقة أعلاه:
+#   * مكرر تام  = نفس الاسم بعد التطبيع (أحمد/احمد، عبدالله/عبد الله، كشيدة، تشكيل...)
+#   * مشابه     = تقابل كلمة بكلمة مع فرق نقاط/تبديل حرفين، أو نفس الاسم مع لقب زائد
+#                 (الاسم الأقصر رباعي على الأقل)، أو حرف مختلف فعلاً بنسبة عالية (❔ تحقق)
+
+DUP_EXACT = "🔁 مكرر تام"
+DUP_NEAR = "≈ مشابه لاسم آخر"
+DUP_UNIQUE = "فريد"
+KIND_EXTRA = "نفس الاسم مع كلمة زائدة (لقب)"
+KIND_STRONG = "فرق نقاط أو تبديل حرفين"
+KIND_WEAK = "❔ حرف مختلف - تحقق"
+
+
+def _excel_row(pos):
+    """رقم الصف كما يظهر في الإكسل (الصف 1 للعناوين)"""
+    return pos + 2
+
+
+def _fmt_rows(rows, limit=15):
+    s = "، ".join(map(str, rows[:limit]))
+    return s + (f" ... (+{len(rows) - limit})" if len(rows) > limit else "")
+
+
+def _groups(norms):
+    """الاسم المطبّع -> أرقام صفوفه في الإكسل (بترتيب الظهور)"""
+    g = {}
+    for pos, n in enumerate(norms):
+        if n:
+            g.setdefault(n, []).append(_excel_row(pos))
+    return g
+
+
+def _first_original(originals, norms):
+    out = {}
+    for o, n in zip(originals, norms):
+        if n and n not in out:
+            out[n] = o
+    return out
+
+
+def _insert_after(df, col, new_cols):
+    """إدراج أعمدة جديدة بعد عمود الاسم مباشرة"""
+    out = df.copy()
+    pos = list(out.columns).index(col) + 1
+    for i, (k, v) in enumerate(new_cols.items()):
+        name = k
+        while name in out.columns:
+            name = f"{name} "
+        out.insert(pos + i, name, v)
+    return out
+
+
+def _near_pairs(index, n):
+    """أسماء أخرى قريبة من n بنفس قواعد المطابقة. يعيد [(الاسم, النوع, النسبة, الفروق)]"""
+    qw = n.split()
+    out = []
+    if len(qw) < 3:           # الاسم الثنائي لا يكفي للحكم بالتشابه
+        return out
+    for c in index._pool(n, qw):
+        if c == n:
+            continue
+        cw = c.split()
+        if len(cw) < 3:
+            continue
+        g = _words_agree(qw, cw)
+        if not g or g[1] < 3:
+            continue
+        if len(cw) != len(qw) and min(len(cw), len(qw)) < 4:
+            continue
+        k, diffs = g[1], g[2]
+        sc = round(fuzz.ratio(" ".join(qw[:k]), " ".join(cw[:k])))
+        if not diffs:
+            kind = KIND_EXTRA
+        elif not _weak(diffs):
+            kind = KIND_STRONG
+        elif sc >= CANDIDATE_THRESHOLD:
+            kind = KIND_WEAK
+        else:
+            continue
+        out.append((c, kind, sc, diffs))
+    return out
+
+
+def find_duplicates(df, name_col, check_near=True, progress_cb=None):
+    """
+    مكررات عمود واحد. يعيد dict:
+      marked: الملف الأصلي + أعمدة التكرار بعد عمود الاسم
+      exact:  مجموعات المكرر التام
+      pairs:  أزواج الأسماء المتشابهة
+      status: حالة كل صف (قائمة)
+      stats:  أرقام الملخص
+    """
+    originals = df[name_col].tolist()
+    norms = df[name_col].apply(normalize_name).tolist()
+    groups = _groups(norms)
+    first = _first_original(originals, norms)
+
+    group_no, exact_rows = {}, []
+    for n, rows in groups.items():
+        if len(rows) > 1:
+            group_no[n] = len(group_no) + 1
+            variants = list(dict.fromkeys(str(originals[r - 2]).strip() for r in rows))
+            exact_rows.append({
+                "رقم المجموعة": group_no[n],
+                "الاسم": first[n],
+                "عدد التكرار": len(rows),
+                "أرقام الصفوف": _fmt_rows(rows, 100),
+                "طرق الكتابة المختلفة": " / ".join(variants) if len(variants) > 1 else "",
+            })
+
+    near, pairs = {}, []
+    if check_near and groups:
+        index = _Index(groups.keys())
+        seen, total = set(), len(groups)
+        for i, n in enumerate(groups, 1):
+            for c, kind, sc, diffs in _near_pairs(index, n):
+                key = (n, c) if n < c else (c, n)
+                if key in seen:
+                    continue
+                seen.add(key)
+                near.setdefault(n, []).append((c, kind))
+                near.setdefault(c, []).append((n, kind))
+                pairs.append({
+                    "الاسم الأول": first[n], "صفوف الأول": _fmt_rows(groups[n]),
+                    "الاسم الثاني": first[c], "صفوف الثاني": _fmt_rows(groups[c]),
+                    "نوع التشابه": kind, "النسبة": f"{sc}%",
+                    "الفرق": "، ".join(f"{_show(a)} ← {_show(b)}" for a, b in diffs),
+                })
+            _tick(progress_cb, i, total)
+    elif progress_cb:
+        _tick(progress_cb, 1, 1)
+
+    status, grp, cnt, other_rows, similar = [], [], [], [], []
+    for pos, n in enumerate(norms):
+        if not n:
+            status.append("")
+            grp.append("")
+            cnt.append("")
+            other_rows.append("")
+            similar.append("")
+            continue
+        e, s = n in group_no, near.get(n, [])
+        status.append(" + ".join(t for t, ok in ((DUP_EXACT, e), (DUP_NEAR, bool(s))) if ok) or DUP_UNIQUE)
+        grp.append(group_no.get(n, ""))
+        cnt.append(len(groups[n]) if e else "")
+        other_rows.append(_fmt_rows([r for r in groups[n] if r != _excel_row(pos)]) if e else "")
+        similar.append(" | ".join(f"{first[c]} (صف {_fmt_rows(groups[c], 5)}) - {k}" for c, k in s[:3]))
+
+    marked = _insert_after(df, name_col, {
+        "حالة التكرار": status, "رقم المجموعة": grp, "عدد التكرار": cnt,
+        "صفوف التكرار الأخرى": other_rows, "أسماء متشابهة": similar,
+    })
+    filled = sum(1 for n in norms if n)
+    stats = {
+        "📊 عدد الصفوف": len(norms),
+        "👤 أسماء فريدة": len(groups),
+        "🔁 مجموعات مكررة": len(group_no),
+        "📄 صفوف زائدة (مكررة)": filled - len(groups),
+        "≈ أزواج متشابهة": len(pairs),
+    }
+    if filled < len(norms):
+        stats["⬜ خلايا فارغة"] = len(norms) - filled
+    return dict(marked=marked, exact=pd.DataFrame(exact_rows), pairs=pd.DataFrame(pairs),
+                status=status, stats=stats)
+
+
+def duplicates_report(df, name_col, check_near=True, progress_cb=None):
+    """ملف واحد: يعيد (الأوراق, الإحصائيات). الورقة = (اسم, جدول, عمود اللون, لون افتراضي)"""
+    d = find_duplicates(df, name_col, check_near, progress_cb)
+    sheets = [("الملف مع التعليم", d["marked"], "حالة التكرار", None),
+              ("المكررات التامة", d["exact"], None, ORANGE)]
+    if check_near:
+        sheets.append(("أسماء متشابهة", d["pairs"], "نوع التشابه", YELLOW))
+    return sheets, d["stats"]
+
+
+def compare_files(df1, df2, col1, col2, label1="الملف الأول", label2="الملف الثاني",
+                  check_near=True, progress_cb=None):
+    """
+    ملفان: كل اسم في الأول يُبحث عنه في الثاني بنفس منطق match_names،
+    + الأسماء الموجودة في الثاني فقط، + المكررات داخل كل ملف.
+    يعيد (الأوراق, الإحصائيات)
+    """
+    norms1 = df1[col1].apply(normalize_name).tolist()
+    norms2 = df2[col2].apply(normalize_name).tolist()
+    groups2 = _groups(norms2)
+    first2 = _first_original(df2[col2].tolist(), norms2)
+    index = _Index(groups2.keys())
+    label_of = lambda c: first2[c]
+
+    cols = {k: [] for k in ("st", "m", "sc", "rw", "note")}
+    confirmed, maybe, cache = set(), {}, {}
+    cnt = dict(ok=0, warn=0, cand=0, none=0)
+    cb0 = _sub_progress(progress_cb, 0, 3)
+    total = len(norms1)
+    for i, n in enumerate(norms1, 1):
+        st_ = m = sc = rw = note = ""
+        if n:
+            if n not in cache:
+                cache[n] = index.find(n)
+            res = cache[n]
+            if res["best"] and not res["rivals"]:
+                b = res["best"]
+                confirmed.add(b)
+                times = len(groups2[b])
+                st_ = f"✅ موجود في {label2}" + (f" ({times} مرات)" if times > 1 else "")
+                m, sc, rw = first2[b], f"{round(res['score'])}%", _fmt_rows(groups2[b])
+                note = _similarity_note(res, label_of)
+                cnt["ok"] += 1
+            elif res["best"]:
+                cands = [res["best"]] + res["rivals"]
+                for c in cands:
+                    maybe.setdefault(c, []).append(_excel_row(i - 1))
+                st_ = NOTE_CLOSE_RIVALS
+                note = " | ".join(f"{first2[c]} (صف {_fmt_rows(groups2[c], 5)})" for c in cands[:3])
+                cnt["warn"] += 1
+            elif res["candidate"]:
+                c, s = res["candidate"]
+                maybe.setdefault(c, []).append(_excel_row(i - 1))
+                st_ = NOTE_CANDIDATE
+                m, sc, rw = first2[c], f"{s}%", _fmt_rows(groups2[c])
+                note = _similarity_note(res, label_of)
+                cnt["cand"] += 1
+            else:
+                st_ = f"❌ غير موجود في {label2}"
+                note = _similarity_note(res, label_of)
+                cnt["none"] += 1
+        for k, v in zip(("st", "m", "sc", "rw", "note"), (st_, m, sc, rw, note)):
+            cols[k].append(v)
+        _tick(cb0, i, total)
+
+    d1 = find_duplicates(df1, col1, check_near, _sub_progress(progress_cb, 1, 3))
+    d2 = find_duplicates(df2, col2, check_near, _sub_progress(progress_cb, 2, 3))
+
+    main = _insert_after(df1, col1, {
+        "الحالة": cols["st"], f"الاسم في {label2}": cols["m"], "النسبة": cols["sc"],
+        f"الصفوف في {label2}": cols["rw"], "تشابه قريب": cols["note"],
+        f"التكرار داخل {label1}": d1["status"],
+    })
+
+    keep, st2 = [], []
+    for pos, n in enumerate(norms2):
+        if n and n not in confirmed:
+            keep.append(pos)
+            st2.append(f"❔ قد يقابل صف {_fmt_rows(maybe[n], 5)} في {label1} - تحقق"
+                       if n in maybe else f"❌ موجود في {label2} فقط")
+    only2 = df2.iloc[keep].reset_index(drop=True)
+    only2.insert(0, "رقم الصف", [_excel_row(p) for p in keep])
+    only2 = _insert_after(only2, col2, {"الحالة": st2,
+                                        f"التكرار داخل {label2}": [d2["status"][p] for p in keep]})
+
+    sheets = [(f"{label1} مقابل {label2}", main, "الحالة", None),
+              (f"في {label2} فقط", only2, "الحالة", None),
+              (f"مكررات {label1}", d1["exact"], None, ORANGE),
+              (f"مكررات {label2}", d2["exact"], None, ORANGE)]
+    if check_near:
+        sheets += [(f"متشابهة {label1}", d1["pairs"], "نوع التشابه", YELLOW),
+                   (f"متشابهة {label2}", d2["pairs"], "نوع التشابه", YELLOW)]
+    stats = {
+        f"📊 {label1}": len(norms1),
+        f"📊 {label2}": len(norms2),
+        "✅ موجود في الاثنين": cnt["ok"],
+        "⚠️ تحقق يدوي": cnt["warn"],
+        "❔ مرشح قريب": cnt["cand"],
+        f"❌ في {label1} فقط": cnt["none"],
+        f"➕ في {label2} فقط": len(keep),
+        f"🔁 مجموعات مكررة - {label1}": d1["stats"]["🔁 مجموعات مكررة"],
+        f"🔁 مجموعات مكررة - {label2}": d2["stats"]["🔁 مجموعات مكررة"],
+    }
+    return sheets, stats
+
+
+_FILL_RULES = (("🔁", ORANGE), ("⚠️", ORANGE), ("❔", BLUE), ("≈", BLUE), ("✅", GREEN), ("❌", RED))
+
+
+def _sheet_title(name, used):
+    t = re.sub(r'[\[\]:*?/\\]', '', str(name)).strip()[:31] or "ورقة"
+    base, i = t, 2
+    while t in used:
+        suffix = f" {i}"
+        t = base[:31 - len(suffix)] + suffix
+        i += 1
+    used.add(t)
+    return t
+
+
+def to_excel_sheets(sheets):
+    """كتابة عدة أوراق ملوّنة: كل ورقة (اسم, جدول, عمود اللون, لون افتراضي)"""
+    output = BytesIO()
+    used = set()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        for name, df, status_col, default_fill in sheets:
+            if df is None:
+                continue
+            if df.empty:
+                df = pd.DataFrame({"ملاحظة": ["لا توجد نتائج"]})
+                status_col, default_fill = None, None
+            title = _sheet_title(name, used)
+            df.to_excel(writer, index=False, sheet_name=title)
+            ws = writer.sheets[title]
+            ws.sheet_view.rightToLeft = True
+            _autofit(ws)
+            hdr = {cell.value: i for i, cell in enumerate(ws[1])}
+            si = hdr.get(status_col) if status_col else None
+            for row in ws.iter_rows(min_row=2, max_row=ws.max_row):
+                val = str(row[si].value or "") if si is not None else ""
+                fill = next((f for mark, f in _FILL_RULES if mark in val), default_fill)
+                if fill is not None:
+                    for cell in row:
+                        cell.fill = fill
+    output.seek(0)
+    return output
