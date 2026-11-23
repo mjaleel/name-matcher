@@ -892,8 +892,8 @@ def find_duplicates(df, name_col, check_near=True, progress_cb=None):
                 if key in seen:
                     continue
                 seen.add(key)
-                near.setdefault(n, []).append((c, kind))
-                near.setdefault(c, []).append((n, kind))
+                near.setdefault(n, []).append((c, kind, sc, diffs))
+                near.setdefault(c, []).append((n, kind, sc, [(b, a) for a, b in diffs]))
                 pairs.append({
                     "الاسم الأول": first[n], "صفوف الأول": _fmt_rows(groups[n]),
                     "الاسم الثاني": first[c], "صفوف الثاني": _fmt_rows(groups[c]),
@@ -904,24 +904,35 @@ def find_duplicates(df, name_col, check_near=True, progress_cb=None):
     elif progress_cb:
         _tick(progress_cb, 1, 1)
 
-    status, grp, cnt, other_rows, similar = [], [], [], [], []
+    status, pct, notes, grp, cnt, other_rows, similar = [], [], [], [], [], [], []
     for pos, n in enumerate(norms):
         if not n:
-            status.append("")
-            grp.append("")
-            cnt.append("")
-            other_rows.append("")
-            similar.append("")
+            for lst in (status, pct, grp, cnt, other_rows, similar):
+                lst.append("")
+            notes.append("⬜ خلية فارغة")
             continue
         e, s = n in group_no, near.get(n, [])
         status.append(" + ".join(t for t, ok in ((DUP_EXACT, e), (DUP_NEAR, bool(s))) if ok) or DUP_UNIQUE)
         grp.append(group_no.get(n, ""))
         cnt.append(len(groups[n]) if e else "")
         other_rows.append(_fmt_rows([r for r in groups[n] if r != _excel_row(pos)]) if e else "")
-        similar.append(" | ".join(f"{first[c]} (صف {_fmt_rows(groups[c], 5)}) - {k}" for c, k in s[:3]))
+        similar.append(" | ".join(f"{first[c]} (صف {_fmt_rows(groups[c], 5)}) - {k}" for c, k, _, _ in s[:3]))
+        s = sorted(s, key=lambda t: -t[2])
+        pct.append("100%" if e else (f"{s[0][2]}%" if s else ""))
+        parts = []
+        if e:
+            parts.append(f"🔁 مكرر {len(groups[n])} مرات - المجموعة {group_no[n]}")
+            variants = list(dict.fromkeys(str(originals[r - 2]).strip() for r in groups[n]))
+            if len(variants) > 1:
+                parts.append("كُتب بأكثر من شكل")
+        for c, k, sc, diffs in s[:3]:
+            d = "، ".join(f"{_show(a)} ← {_show(b)}" for a, b in diffs)
+            parts.append(f"≈ يشبه {first[c]} (صف {_fmt_rows(groups[c], 5)}) {sc}% - {k}"
+                         + (f": {d}" if d else ""))
+        notes.append(" | ".join(parts) or "✔ غير مكرر")
 
     marked = _insert_after(df, name_col, {
-        "حالة التكرار": status, "رقم المجموعة": grp, "عدد التكرار": cnt,
+        "حالة التكرار": status, "نسبة التشابه": pct, "ملاحظة": notes, "رقم المجموعة": grp, "عدد التكرار": cnt,
         "صفوف التكرار الأخرى": other_rows, "أسماء متشابهة": similar,
     })
     filled = sum(1 for n in norms if n)
@@ -1007,7 +1018,7 @@ def compare_files(df1, df2, col1, col2, label1="الملف الأول", label2="
     d2 = find_duplicates(df2, col2, check_near, _sub_progress(progress_cb, 2, 3))
 
     main = _insert_after(df1, col1, {
-        "الحالة": cols["st"], f"الاسم في {label2}": cols["m"], "النسبة": cols["sc"],
+        "ملاحظة": cols["st"], f"الاسم في {label2}": cols["m"], "نسبة التطابق": cols["sc"],
         f"الصفوف في {label2}": cols["rw"], "تشابه قريب": cols["note"],
         f"التكرار داخل {label1}": d1["status"],
     })
@@ -1020,11 +1031,11 @@ def compare_files(df1, df2, col1, col2, label1="الملف الأول", label2="
                        if n in maybe else f"❌ موجود في {label2} فقط")
     only2 = df2.iloc[keep].reset_index(drop=True)
     only2.insert(0, "رقم الصف", [_excel_row(p) for p in keep])
-    only2 = _insert_after(only2, col2, {"الحالة": st2,
+    only2 = _insert_after(only2, col2, {"ملاحظة": st2,
                                         f"التكرار داخل {label2}": [d2["status"][p] for p in keep]})
 
-    sheets = [(f"{label1} مقابل {label2}", main, "الحالة", None),
-              (f"في {label2} فقط", only2, "الحالة", None),
+    sheets = [(f"{label1} مقابل {label2}", main, "ملاحظة", None),
+              (f"في {label2} فقط", only2, "ملاحظة", None),
               (f"مكررات {label1}", d1["exact"], None, ORANGE),
               (f"مكررات {label2}", d2["exact"], None, ORANGE)]
     if check_near:
