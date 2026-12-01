@@ -264,7 +264,7 @@ ADD_TWO = "📄📄 ملفان منفصلان"
 
 
 def added_section():
-    st.subheader("➕ استخراج المضاف بين نسختين")
+    st.subheader("➕ استخراج المضاف وتدقيق الشهر")
     st.caption("للحالة: نسخة قديمة، ونسخة جديدة فيها القديم + إضافات لا تعرف مكانها. "
                "يستخرج الإضافات تلقائياً ثم يفحص كل اسم مضاف: جديد فعلاً، أم مكرر، أم تعديل إملائي لاسم قديم.")
     mode = st.radio("مصدر النسختين:", [ADD_ONE, ADD_TWO], horizontal=True, key="add_mode")
@@ -314,10 +314,14 @@ def added_section():
                              key="add_col_new")
     if len(new) < len(old):
         st.warning("⚠️ الورقة «الجديدة» أصغر من «القديمة» - تأكد أنك لم تعكسهما.")
-    check_near = st.checkbox("≈ البحث عن المتشابهة داخل المضاف أيضاً", value=True, key="add_near")
+    full = st.checkbox("🧾 تدقيق شهري كامل لقائمة الجديد (المكرر داخل القائمة كلها، أخطاء الكتابة، "
+                       "الأسماء الثلاثية، من خرج من القائمة)", value=True, key="add_full")
+    check_near = st.checkbox("≈ البحث عن الأسماء المتشابهة أيضاً"
+                             + (" (عدة دقائق في الملفات الكبيرة)" if full else ""),
+                             value=True, key="add_near")
 
     sig = (mode, src_old[0].file_id, src_old[1], src_new[0].file_id, src_new[1],
-           col_old, col_new, check_near)
+           col_old, col_new, check_near, full)
 
     if st.button("🚀 استخراج المضاف", key="add_btn"):
         bar = st.progress(0.0, text="جاري الفحص...")
@@ -326,11 +330,11 @@ def added_section():
             bar.progress(min(done / max(total, 1), 1.0), text=f"جاري الفحص... {done:,} / {total:,}")
 
         try:
-            sheets, stats = mc.extract_added(old, new, col_old, col_new, "القديم", "الجديد",
-                                             check_near, cb)
+            fn = mc.monthly_audit if full else mc.extract_added
+            sheets, stats = fn(old, new, col_old, col_new, "القديم", "الجديد", check_near, cb)
             bar.progress(1.0, text="جاري تجهيز ملف الإكسل...")
             xls = mc.to_excel_sheets(sheets).getvalue()
-            st.session_state["add_result"] = dict(sheets=sheets, stats=stats, xls=xls, sig=sig)
+            st.session_state["add_result"] = dict(sheets=sheets, stats=stats, xls=xls, sig=sig, full=full)
             bar.empty()
         except Exception as e:
             bar.empty()
@@ -352,13 +356,17 @@ def added_section():
             col.metric(k, f"{v:,}")
     if s["➕ المضاف"] - s["➖ محذوف أو معدّل"] != s["📐 الفرق في العدد"]:
         st.warning("⚠️ المضاف ناقص المحذوف لا يساوي فرق العدد: توجد خلايا اسم فارغة في إحدى النسختين.")
-    st.markdown("💡 **ألوان الإكسل:** 🟢 جديد فعلاً &nbsp; 🟠 اسمه موجود في القديم / تحقق &nbsp; "
-                "🟡 تعديل إملائي محتمل &nbsp; 🔵 مرشح قريب &nbsp; 🔴 محذوف من الجديد")
-    st.caption("أرقام الصفوف في ورقتي «مكررات/متشابهة داخل المضاف» تشير إلى صفوف ورقة المضاف.")
+    st.markdown("💡 **ألوان الإكسل:** 🟢 جديد فعلاً &nbsp; 🟠 مكرر / تحقق &nbsp; "
+                "🟡 تغيّرت الكتابة &nbsp; 🔵 مرشح أو مشابه ضعيف &nbsp; 🔴 خطأ أو خرج من القائمة")
+    if r.get("full"):
+        st.caption("أرقام الصفوف في أوراق المكرر والمشابه والأخطاء تشير إلى صفوف قائمة الجديد.")
+    else:
+        st.caption("أرقام الصفوف في ورقتي «مكررات/متشابهة داخل المضاف» تشير إلى صفوف ورقة المضاف.")
     tabs = st.tabs([f"{name} ({len(df):,})" for name, df, _, _ in r["sheets"]])
     for t, (_, df, _, _) in zip(tabs, r["sheets"]):
         show_table(t, df)
-    st.download_button("⬇️ تحميل النتائج", r["xls"], file_name="المضاف.xlsx",
+    st.download_button("⬇️ تحميل النتائج", r["xls"],
+                       file_name="تدقيق_الشهر.xlsx" if r.get("full") else "المضاف.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                        key="add_download")
 
