@@ -19,6 +19,7 @@
 """
 import bisect
 import re
+from collections import Counter
 from io import BytesIO
 
 import pandas as pd
@@ -1055,7 +1056,7 @@ def compare_files(df1, df2, col1, col2, label1="الملف الأول", label2="
     return sheets, stats
 
 
-_FILL_RULES = (("🔁", ORANGE), ("⚠️", ORANGE), ("❔", BLUE), ("≈", BLUE), ("✅", GREEN), ("❌", RED))
+_FILL_RULES = (("✏️", YELLOW), ("🔁", ORANGE), ("⚠️", ORANGE), ("❔", BLUE), ("≈", BLUE), ("✅", GREEN), ("❌", RED))
 
 
 def _sheet_title(name, used):
@@ -1095,3 +1096,155 @@ def to_excel_sheets(sheets):
                         cell.fill = fill
     output.seek(0)
     return output
+
+# ============ استخراج المضاف بين نسختين (قديمة وجديدة) ============
+# النسخة الجديدة = القديمة + زيادة. لا نعرف أي الصفوف هي الزيادة، فنستخرجها بعدّ الأسماء:
+#   لكل اسم (بعد التطبيع): عدد مرات ظهوره في الجديد - عدد مرات ظهوره في القديم = الزيادة.
+#   المرور من أسفل الجديد للأعلى، لأن الإضافات تكون غالباً في آخر الملف.
+# ثم يُفحص كل اسم مضاف مقابل القديم بنفس منطق match_names.
+
+ADD_DUP = "🔁 الاسم موجود أصلاً في القديم - مكرر أو شخص بنفس الاسم"
+ADD_EDIT = "✏️ تعديل إملائي محتمل لاسم قديم"
+ADD_SIMILAR = "⚠️ مشابه لاسم موجود في القديم - تحقق"
+ADD_NEW = "✅ جديد - غير موجود في القديم"
+REM_EDIT = "✏️ ربما عُدّل إملاؤه في الجديد"
+REM_GONE = "❌ موجود في القديم ومحذوف من الجديد"
+
+
+def split_added_removed(old_norms, new_norms):
+    """يعيد (مواقع الصفوف المضافة في الجديد, مواقع الصفوف المحذوفة/المعدّلة في القديم)"""
+    cnt = Counter(n for n in old_norms if n)
+    added = []
+    for i in range(len(new_norms) - 1, -1, -1):
+        n = new_norms[i]
+        if not n:
+            continue
+        if cnt[n] > 0:
+            cnt[n] -= 1
+        else:
+            added.append(i)
+    added.reverse()
+    removed = []
+    for i, n in enumerate(old_norms):
+        if n and cnt[n] > 0:
+            cnt[n] -= 1
+            removed.append(i)
+    return added, removed
+
+
+def extract_added(old_df, new_df, old_col, new_col, label_old="القديم", label_new="الجديد",
+                  check_near=True, progress_cb=None):
+    """يعيد (الأوراق, الإحصائيات) بنفس شكل compare_files"""
+    old_norms = old_df[old_col].apply(normalize_name).tolist()
+    new_norms = new_df[new_col].apply(normalize_name).tolist()
+    added, removed = split_added_removed(old_norms, new_norms)
+
+    groups_old = _groups(old_norms)
+    first_old = _first_original(old_df[old_col].tolist(), old_norms)
+    removed_set = {old_norms[i] for i in removed}
+    index = _Index(groups_old.keys())
+    label_of = lambda c: first_old[c]
+    new_originals = new_df[new_col].tolist()
+
+    cols = {k: [] for k in ("st", "m", "sc", "rw", "note")}
+    edited_to = {}          # اسم قديم اختفى -> [(صف في الجديد, الاسم الجديد)]
+    cnt = dict(dup=0, edit=0, sim=0, cand=0, new=0)
+    cache = {}
+    cb0 = _sub_progress(progress_cb, 0, 2)
+    total = len(added)
+
+    def link(c, i):
+        if c in removed_set:
+            edited_to.setdefault(c, []).append((_excel_row(i), new_originals[i]))
+            return True
+        return False
+
+    for j, i in enumerate(added, 1):
+        n = new_norms[i]
+        if n not in cache:
+            cache[n] = index.find(n)
+        res = cache[n]
+        m = sc = rw = ""
+        note = _similarity_note(res, label_of)
+        target = None
+        if res["best"] and not res["rivals"]:
+            target = res["best"]
+            if target == n:
+                st_ = ADD_DUP
+                cnt["dup"] += 1
+            elif link(target, i):
+                st_ = ADD_EDIT
+                cnt["edit"] += 1
+            else:
+                st_ = ADD_SIMILAR
+                cnt["sim"] += 1
+            sc = f"{round(res['score'])}%"
+        elif res["best"]:
+            cands = [res["best"]] + res["rivals"]
+            for c in cands:
+                link(c, i)
+            st_ = NOTE_CLOSE_RIVALS
+            note = " | ".join(f"{first_old[c]} (صف {_fmt_rows(groups_old[c], 5)})" for c in cands[:3])
+            cnt["sim"] += 1
+        elif res["candidate"]:
+            target, s = res["candidate"]
+            if link(target, i):
+                st_ = ADD_EDIT + " (❔ تحقق)"
+                cnt["edit"] += 1
+            else:
+                st_ = NOTE_CANDIDATE
+                cnt["cand"] += 1
+            sc = f"{s}%"
+        else:
+            st_ = ADD_NEW
+            cnt["new"] += 1
+        if target:
+            m, rw = first_old[target], _fmt_rows(groups_old[target])
+        for k, v in zip(("st", "m", "sc", "rw", "note"), (st_, m, sc, rw, note)):
+            cols[k].append(v)
+        _tick(cb0, j, total)
+    if not total:
+        _tick(cb0, 1, 1)
+
+    added_df = new_df.iloc[added].reset_index(drop=True)
+    d = find_duplicates(added_df, new_col, check_near, _sub_progress(progress_cb, 1, 2))
+
+    main = _insert_after(added_df, new_col, {
+        "الحالة": cols["st"], f"الاسم في {label_old}": cols["m"], "نسبة التطابق": cols["sc"],
+        f"الصفوف في {label_old}": cols["rw"], "تشابه قريب": cols["note"],
+        "التكرار داخل المضاف": d["status"],
+    })
+    main.insert(0, f"رقم الصف في {label_new}", [_excel_row(i) for i in added])
+
+    rst, rnew = [], []
+    for i in removed:
+        hits = edited_to.get(old_norms[i])
+        if hits:
+            rst.append(f"{REM_EDIT} (صف {_fmt_rows([r for r, _ in hits], 5)})")
+            rnew.append(" / ".join(dict.fromkeys(str(nm) for _, nm in hits)))
+        else:
+            rst.append(REM_GONE)
+            rnew.append("")
+    rem = old_df.iloc[removed].reset_index(drop=True)
+    rem = _insert_after(rem, old_col, {"الحالة": rst, f"الاسم في {label_new}": rnew})
+    rem.insert(0, f"رقم الصف في {label_old}", [_excel_row(i) for i in removed])
+
+    sheets = [(f"المضاف في {label_new}", main, "الحالة", None),
+              ("المحذوف أو المعدّل", rem, "الحالة", None),
+              ("مكررات داخل المضاف", d["exact"], None, ORANGE)]
+    if check_near:
+        sheets.append(("متشابهة داخل المضاف", d["pairs"], "نوع التشابه", YELLOW))
+    stats = {
+        f"📊 {label_old}": len(old_df),
+        f"📊 {label_new}": len(new_df),
+        "📐 الفرق في العدد": len(new_df) - len(old_df),
+        "➕ المضاف": len(added),
+        "➖ محذوف أو معدّل": len(removed),
+        "✅ جديد فعلاً": cnt["new"],
+        "🔁 اسمه موجود في القديم": cnt["dup"],
+        "✏️ تعديل إملائي محتمل": cnt["edit"],
+        "⚠️ مشابه - تحقق": cnt["sim"],
+        "❔ مرشح قريب": cnt["cand"],
+        "🔁 مجموعات مكررة داخل المضاف": d["stats"]["🔁 مجموعات مكررة"],
+    }
+    return sheets, stats
