@@ -11,9 +11,15 @@ st.title("🔐 نظام مطابقة الأسماء")
 
 
 @st.cache_data(show_spinner="جاري قراءة الملف...")
-def load_excel(data: bytes, _name: str):
+def load_excel(data: bytes, _name: str, sheet=0):
     from io import BytesIO
-    return pd.read_excel(BytesIO(data))
+    return pd.read_excel(BytesIO(data), sheet_name=sheet)
+
+
+@st.cache_data(show_spinner=False)
+def sheet_names(data: bytes, _name: str):
+    from io import BytesIO
+    return pd.ExcelFile(BytesIO(data)).sheet_names
 
 
 def show_table(container, df):
@@ -253,14 +259,121 @@ def duplicates_section():
                        key="dup_download")
 
 
+ADD_ONE = "📄 ملف واحد بورقتين"
+ADD_TWO = "📄📄 ملفان منفصلان"
+
+
+def added_section():
+    st.subheader("➕ استخراج المضاف بين نسختين")
+    st.caption("للحالة: نسخة قديمة، ونسخة جديدة فيها القديم + إضافات لا تعرف مكانها. "
+               "يستخرج الإضافات تلقائياً ثم يفحص كل اسم مضاف: جديد فعلاً، أم مكرر، أم تعديل إملائي لاسم قديم.")
+    mode = st.radio("مصدر النسختين:", [ADD_ONE, ADD_TWO], horizontal=True, key="add_mode")
+
+    if mode == ADD_ONE:
+        f = st.file_uploader("📄 الملف (فيه الورقتان)", type="xlsx", key="add_file")
+        if not f:
+            return
+        try:
+            names = sheet_names(f.getvalue(), f.name)
+        except Exception as e:
+            st.error(f"❌ تعذّرت قراءة الملف: {e}")
+            return
+        if len(names) < 2:
+            st.warning("⚠️ الملف فيه ورقة واحدة فقط - اختر «ملفان منفصلان» أو أضف الورقة الثانية.")
+            return
+        c = st.columns(2)
+        s_old = c[0].selectbox("🗂️ الورقة القديمة:", names, index=0, key="add_s_old")
+        s_new = c[1].selectbox("🗂️ الورقة الجديدة:", names, index=1, key="add_s_new")
+        if s_old == s_new:
+            st.warning("⚠️ اختر ورقتين مختلفتين.")
+            return
+        src_old, src_new = (f, s_old), (f, s_new)
+    else:
+        c = st.columns(2)
+        f_old = c[0].file_uploader("📄 الملف القديم", type="xlsx", key="add_f_old")
+        f_new = c[1].file_uploader("📄 الملف الجديد", type="xlsx", key="add_f_new")
+        if not f_old or not f_new:
+            return
+        src_old, src_new = (f_old, 0), (f_new, 0)
+
+    try:
+        old = load_excel(src_old[0].getvalue(), src_old[0].name, src_old[1])
+        new = load_excel(src_new[0].getvalue(), src_new[0].name, src_new[1])
+    except Exception as e:
+        st.error(f"❌ تعذّرت قراءة البيانات: {e}")
+        return
+
+    st.markdown("---")
+    c = st.columns(2)
+    c[0].caption(f"القديم: {len(old):,} صف")
+    c[1].caption(f"الجديد: {len(new):,} صف")
+    col_old = c[0].selectbox("🔹 عمود الاسم في القديم:", old.columns.tolist(), key="add_col_old")
+    new_cols = new.columns.tolist()
+    col_new = c[1].selectbox("🔹 عمود الاسم في الجديد:", new_cols,
+                             index=new_cols.index(col_old) if col_old in new_cols else 0,
+                             key="add_col_new")
+    if len(new) < len(old):
+        st.warning("⚠️ الورقة «الجديدة» أصغر من «القديمة» - تأكد أنك لم تعكسهما.")
+    check_near = st.checkbox("≈ البحث عن المتشابهة داخل المضاف أيضاً", value=True, key="add_near")
+
+    sig = (mode, src_old[0].file_id, src_old[1], src_new[0].file_id, src_new[1],
+           col_old, col_new, check_near)
+
+    if st.button("🚀 استخراج المضاف", key="add_btn"):
+        bar = st.progress(0.0, text="جاري الفحص...")
+
+        def cb(done, total):
+            bar.progress(min(done / max(total, 1), 1.0), text=f"جاري الفحص... {done:,} / {total:,}")
+
+        try:
+            sheets, stats = mc.extract_added(old, new, col_old, col_new, "القديم", "الجديد",
+                                             check_near, cb)
+            bar.progress(1.0, text="جاري تجهيز ملف الإكسل...")
+            xls = mc.to_excel_sheets(sheets).getvalue()
+            st.session_state["add_result"] = dict(sheets=sheets, stats=stats, xls=xls, sig=sig)
+            bar.empty()
+        except Exception as e:
+            bar.empty()
+            st.session_state.pop("add_result", None)
+            st.error(f"❌ حدث خطأ أثناء الفحص: {e}")
+
+    r = st.session_state.get("add_result")
+    if r and r["sig"] != sig:
+        st.info("ℹ️ تغيّرت الإعدادات أو الملفات - اضغط «استخراج المضاف» لإعادة الفحص.")
+        r = None
+    if not r:
+        return
+
+    st.success("✅ تم الفحص بنجاح!")
+    s = r["stats"]
+    items = list(s.items())
+    for i in range(0, len(items), 5):
+        for col, (k, v) in zip(st.columns(5), items[i:i + 5]):
+            col.metric(k, f"{v:,}")
+    if s["➕ المضاف"] - s["➖ محذوف أو معدّل"] != s["📐 الفرق في العدد"]:
+        st.warning("⚠️ المضاف ناقص المحذوف لا يساوي فرق العدد: توجد خلايا اسم فارغة في إحدى النسختين.")
+    st.markdown("💡 **ألوان الإكسل:** 🟢 جديد فعلاً &nbsp; 🟠 اسمه موجود في القديم / تحقق &nbsp; "
+                "🟡 تعديل إملائي محتمل &nbsp; 🔵 مرشح قريب &nbsp; 🔴 محذوف من الجديد")
+    st.caption("أرقام الصفوف في ورقتي «مكررات/متشابهة داخل المضاف» تشير إلى صفوف ورقة المضاف.")
+    tabs = st.tabs([f"{name} ({len(df):,})" for name, df, _, _ in r["sheets"]])
+    for t, (_, df, _, _) in zip(tabs, r["sheets"]):
+        show_table(t, df)
+    st.download_button("⬇️ تحميل النتائج", r["xls"], file_name="المضاف.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       key="add_download")
+
+
 password = st.text_input("أدخل كلمة المرور:", type="password")
 
 if password == "mjaleel":
     st.success("✅ تم التحقق من كلمة المرور.")
-    tab_match, tab_dup = st.tabs(["📋 مطابقة الأسماء", "🔁 استخراج المكررات"])
+    tab_match, tab_dup, tab_add = st.tabs(["📋 مطابقة الأسماء", "🔁 استخراج المكررات",
+                                           "➕ استخراج المضاف"])
     with tab_match:
         names_section()
     with tab_dup:
         duplicates_section()
+    with tab_add:
+        added_section()
 elif password:
     st.error("❌ كلمة المرور غير صحيحة.")
