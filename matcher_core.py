@@ -1220,7 +1220,9 @@ def extract_added(old_df, new_df, old_col, new_col, label_old="القديم", la
     for i in removed:
         hits = edited_to.get(old_norms[i])
         if hits:
-            rst.append(f"{REM_EDIT} (صف {_fmt_rows([r for r, _ in hits], 5)})")
+            shorter = len(normalize_name(hits[0][1]).split()) < len(old_norms[i].split())
+            rst.append(f"{REM_EDIT} (صف {_fmt_rows([r for r, _ in hits], 5)})"
+                       + (" - حُذفت كلمات من الاسم" if shorter else " - تغيّر حرف"))
             rnew.append(" / ".join(dict.fromkeys(str(nm) for _, nm in hits)))
         else:
             rst.append(REM_GONE)
@@ -1247,4 +1249,113 @@ def extract_added(old_df, new_df, old_col, new_col, label_old="القديم", la
         "❔ مرشح قريب": cnt["cand"],
         "🔁 مجموعات مكررة داخل المضاف": d["stats"]["🔁 مجموعات مكررة"],
     }
+    return sheets, stats
+
+
+# ============ تدقيق شهري كامل: الشهر الماضي مقابل هذا الشهر ============
+
+ERR_SHORT = "❌ اسم ثنائي - كلمتان ملتصقتان غالباً"
+ERR_ABD = "❌ الاسم ينتهي بـ«عبد» - مبتور"
+ERR_HIDDEN = "⚠️ رمز مخفي أو حرف غير عربي"
+THREE_WORDS = "⚠️ اسم ثلاثي - لا يكفي لتمييز الشخص"
+_NON_AR = re.compile(r'[^\u0600-\u06FF\s]')
+
+
+def name_errors(df, name_col):
+    """أخطاء الكتابة + الأسماء الثلاثية. يعيد (جدول الأخطاء, جدول الثلاثية)"""
+    errs, three = [], []
+    for pos, o in enumerate(df[name_col].tolist()):
+        n = normalize_name(o)
+        if not n:
+            continue
+        row, w, issues = _excel_row(pos), len(n.split()), []
+        if w <= 2:
+            issues.append(ERR_SHORT)
+        if n.endswith(" عبد"):
+            issues.append(ERR_ABD)
+        if _NON_AR.search(str(o)):
+            issues.append(ERR_HIDDEN)
+        if issues:
+            errs.append({"رقم الصف": row, "الاسم": o, "الخطأ": " | ".join(issues)})
+        if w == 3:
+            three.append({"رقم الصف": row, "الاسم": o, "الحالة": THREE_WORDS})
+    return pd.DataFrame(errs), pd.DataFrame(three)
+
+
+def monthly_audit(old_df, new_df, old_col, new_col, label_old="الشهر الماضي", label_new="هذا الشهر",
+                  check_near=True, progress_cb=None):
+    """
+    تدقيق قائمة هذا الشهر قبل الصرف:
+      المكرر التام والمشابه داخل القائمة الجديدة كلها، أخطاء الكتابة، الأسماء الثلاثية،
+      المضاف (جديد/مكرر/تعديل)، ومن خرج من القائمة أو تغيّرت كتابة اسمه.
+    """
+    a_sheets, a_stats = extract_added(old_df, new_df, old_col, new_col, label_old, label_new,
+                                      False, _sub_progress(progress_cb, 0, 3))
+    main, rem = a_sheets[0][1], a_sheets[1][1]
+    added_rows = set(main[f"رقم الصف في {label_new}"].tolist())
+
+    d = find_duplicates(new_df, new_col, check_near, _sub_progress(progress_cb, 1, 3))
+    rows_of = lambda s: [int(x) for x in str(s).replace("،", " ").replace("+", " ").split() if x.isdigit()]
+    kind_of = lambda s: "مضاف" if any(r in added_rows for r in rows_of(s)) else "قديم"
+
+    ex = d["exact"].copy()
+    if not ex.empty:
+        ex.insert(0, "الحالة", "🔁 مكرر تام - احتمال صرف مزدوج")
+        ex["مضاف/قديم"] = [kind_of(s) for s in ex["أرقام الصفوف"]]
+    pairs = d["pairs"].copy()
+    strong = weak = pd.DataFrame()
+    if not pairs.empty:
+        pairs["الأول"] = [kind_of(s) for s in pairs["صفوف الأول"]]
+        pairs["الثاني"] = [kind_of(s) for s in pairs["صفوف الثاني"]]
+        is_weak = pairs["نوع التشابه"] == KIND_WEAK
+        strong = pairs[~is_weak].copy()
+        strong["نوع التشابه"] = "⚠️ " + strong["نوع التشابه"]
+        strong = strong.sort_values("نوع التشابه", ascending=False).reset_index(drop=True)
+        weak = pairs[is_weak].reset_index(drop=True)
+
+    errs, three = name_errors(new_df, new_col)
+    _tick(_sub_progress(progress_cb, 2, 3), 1, 1)
+
+    st_ = rem["الحالة"].astype(str) if not rem.empty else pd.Series(dtype=str)
+    gone = int(st_.str.startswith("❌").sum())
+    shortened = int(st_.str.contains("حُذفت كلمات", regex=False).sum())
+    edited = int(st_.str.startswith("✏️").sum())
+
+    stats = {
+        f"📊 {label_old}": len(old_df),
+        f"📊 {label_new}": len(new_df),
+        "📐 الفرق في العدد": len(new_df) - len(old_df),
+        "🔁 مكرر تام": d["stats"]["🔁 مجموعات مكررة"],
+        "⚠️ مشابه قوي": len(strong),
+        "❔ مشابه ضعيف": len(weak),
+        "❌ أخطاء كتابة": len(errs),
+        "⚠️ أسماء ثلاثية": len(three),
+        "✅ جدد فعلاً": a_stats["✅ جديد فعلاً"],
+        f"❌ خرجوا من {label_new}": gone,
+        "✏️ تغيّرت كتابة الاسم": edited,
+        "✂️ منها قُصّر الاسم": shortened,
+        "➕ المضاف": a_stats["➕ المضاف"],
+        "➖ محذوف أو معدّل": a_stats["➖ محذوف أو معدّل"],
+    }
+    notes = {
+        "🔁 مكرر تام": "نفس الاسم مرتين في القائمة - الأخطر",
+        "⚠️ مشابه قوي": "نفس الاسم مع لقب زائد، أو فرق نقاط - غالباً نفس الشخص بكتابتين",
+        "❔ مشابه ضعيف": "حرف مختلف (احمد/محمد) - غالباً أشخاص مختلفون",
+        "❌ أخطاء كتابة": "كلمات ملتصقة، اسم مبتور بـ«عبد»، رموز مخفية",
+        "⚠️ أسماء ثلاثية": "ناقصة - لا تكفي للتمييز",
+        "✅ جدد فعلاً": f"غير موجودين في {label_old} بأي كتابة",
+        f"❌ خرجوا من {label_new}": "تأكد أن حذفهم مقصود",
+        "✏️ تغيّرت كتابة الاسم": f"نفس الشخص بكتابة مختلفة عن {label_old}",
+    }
+    summ = pd.DataFrame([{"البند": k, "العدد": v, "الشرح": notes.get(k, "")} for k, v in stats.items()])
+
+    sheets = [("الملخص", summ, None, None),
+              ("1 مكرر تام", ex, "الحالة", None),
+              ("2 مشابه قوي", strong, "نوع التشابه", None),
+              ("3 أخطاء كتابة", errs, "الخطأ", None),
+              (f"4 المضاف في {label_new}", main, "الحالة", None),
+              ("5 خرجوا أو تغيرت كتابتهم", rem, "الحالة", None),
+              ("6 أسماء ثلاثية", three, "الحالة", None)]
+    if check_near:
+        sheets.append(("7 مشابه ضعيف", weak, "نوع التشابه", None))
     return sheets, stats
