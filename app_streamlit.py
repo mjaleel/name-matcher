@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
 # تشغيل:  streamlit run app_streamlit.py   (يجب أن يكون matcher_core.py بجانبه)
+import re
+from datetime import date
+
 import pandas as pd
 import streamlit as st
 
@@ -22,9 +25,175 @@ def sheet_names(data: bytes, _name: str):
     return pd.ExcelFile(BytesIO(data)).sheet_names
 
 
-def show_table(container, df):
+# ============ طريقة عرض التاريخ (التاب الأخير) ============
+
+DATE_ORIGINAL = "كما في ملفاتي الأصلية"
+DATE_ORDERS = {                        # النص الظاهر في القائمة -> أجزاء التاريخ بالترتيب
+    "سنة / شهر / يوم": ("yyyy", "mm", "dd"),
+    "يوم / شهر / سنة": ("dd", "mm", "yyyy"),
+    "شهر / يوم / سنة": ("mm", "dd", "yyyy"),
+    "سنة / شهر": ("yyyy", "mm"),
+    "شهر / سنة": ("mm", "yyyy"),
+    "السنة فقط": ("yyyy",),
+    DATE_ORIGINAL: None,
+}
+DATE_SEPS = {"/  مائلة": "/", "-  شارحة": "-", ".  نقطة": ".", "مسافة": " ", "بدون فاصل": ""}
+TEXT_AUTO, TEXT_MDY, TEXT_DMY = "تلقائي", "شهر/يوم/سنة (7/28/1992)", "يوم/شهر/سنة (28/7/1992)"
+
+
+def build_format(order, sep):
+    """تنسيق الإكسل. الشرطة \\ قبل الفاصل تثبّته، وإلا بدّله ويندوز حسب إعدادات الجهاز"""
+    parts = DATE_ORDERS[order]
+    return None if parts is None else (f"\\{sep}" if sep else "").join(parts)
+
+
+DEFAULT_DATE = "yyyy\\/mm\\/dd"
+SYSTEM_DATE = "mm-dd-yy"               # تنسيق الإكسل الافتراضي: شكله يتبع إعدادات ويندوز
+
+
+@st.cache_data(show_spinner=False)
+def date_formats_of(data: bytes, _name: str):
+    """تنسيق التاريخ لكل عمود في الورقة الأولى: {رقم العمود: تنسيق الإكسل}"""
+    from io import BytesIO
+    from openpyxl import load_workbook
+    wb = load_workbook(BytesIO(data), read_only=True)
+    found = {}
+    for row in wb.worksheets[0].iter_rows(min_row=2, max_row=2000):
+        for i, cell in enumerate(row):
+            if i not in found and isinstance(cell.value, date):
+                found[i] = cell.number_format
+    wb.close()
+    return found
+
+
+def original_formats(file, df):
+    """{اسم العمود: تنسيقه في الملف الأصلي}"""
+    return {df.columns[i]: f for i, f in date_formats_of(file.getvalue(), file.name).items()
+            if i < len(df.columns)}
+
+
+def render_date(v, fmt):
+    """عرض التاريخ على الشاشة بنفس تنسيق الإكسل"""
+    if not isinstance(v, date) or pd.isna(v):
+        return v
+    if fmt == SYSTEM_DATE:
+        fmt = DEFAULT_DATE
+    fmt = re.sub(r'\[[^\]]*\]|[\\"]', "", fmt.split(";")[0])
+    codes = {"yyyy": "%Y", "yy": "%y", "mmmm": "%B", "mmm": "%b", "mm": "%m", "dddd": "%A",
+             "ddd": "%a", "dd": "%d", "hh": "%H", "ss": "%S", "am/pm": "%p"}
+
+    def one(m):
+        t = m.group(0).lower()
+        if re.match(r"h+:mm", t):
+            return v.strftime("%H:%M")
+        if t in ("d", "m"):
+            return str(v.day if t == "d" else v.month)
+        return v.strftime(codes[t]) if t in codes else t
+    return re.sub(r"(?i)am/pm|h+:mm|y+|m+|d+|h+|s+", one, fmt)
+
+
+# ---- التواريخ المكتوبة كنص مثل 7/28/1992 ----
+
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_HIDDEN = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_TEXT_DATE = re.compile(r"(\d{1,4})\s*([/\\.-])\s*(\d{1,2})\s*\2\s*(\d{1,4})(?:\s+0?0:00(?::00)?)?")
+
+
+def split_text_date(v):
+    """(الجزء الأول, الثاني, الثالث, الفاصل) أو None. السنة أربعة أرقام حصراً"""
+    if not isinstance(v, str):
+        return None
+    m = _TEXT_DATE.fullmatch(_HIDDEN.sub("", v).translate(_DIGITS).strip())
+    if not m or (len(m[1]) == 4) == (len(m[4]) == 4) or len(m[1]) == 3 or len(m[4]) == 3:
+        return None
+    return int(m[1]), int(m[3]), int(m[4]), m[2]
+
+
+def to_date(parts, month_first):
+    a, b, c, _ = parts
+    if a > 31:                         # السنة أولاً: سنة/شهر/يوم
+        y, mo, d = a, b, c
+    else:
+        y, mo, d = (c, a, b) if month_first else (c, b, a)
+        if mo > 12 >= d:               # رقم أكبر من 12 لا يكون شهراً: الترتيب محسوم
+            mo, d = d, mo
+    try:
+        return pd.Timestamp(y, mo, d) if y >= 1900 else None
+    except ValueError:
+        return None
+
+
+@st.cache_data(show_spinner=False)
+def read_text_dates(_values, key, order):
+    """يحوّل عموداً فيه تواريخ نصية. key لتمييز العمود في الذاكرة. يعيد None إن لم يكن عمود تواريخ"""
+    filled = [v for v in _values if not pd.isna(v) and str(v).strip()]
+    real = [v for v in filled if isinstance(v, date)]
+    parsed = [x for x in map(split_text_date, filled) if x]
+    if not parsed or (len(parsed) + len(real)) * 2 < len(filled):
+        return None
+    short = [x for x in parsed if x[0] <= 31]
+    mdy = sum(x[1] > 12 for x in short)
+    dmy = sum(x[0] > 12 for x in short)
+    month_first = order == TEXT_MDY or (order == TEXT_AUTO and mdy >= dmy)
+    out, done = [], 0
+    for v in _values:
+        x = split_text_date(v)
+        d = to_date(x, month_first) if x else None
+        done += d is not None
+        out.append(v if d is None else d)
+    sep = parsed[0][3]
+    parts = ("yyyy", "m", "d") if not short else ("m", "d", "yyyy") if month_first else ("d", "m", "yyyy")
+    return dict(
+        values=out, done=done, left=len(filled) - len(real) - done, month_first=month_first,
+        short=bool(short), fmt=f"\\{sep}".join(parts),
+        unsure=order == TEXT_AUTO and bool(short) and not mdy and not dmy,
+        mixed=bool(mdy and dmy),
+        # إكسل حوّل ما فهمه (اليوم ≤ 12) بعد قلب اليوم والشهر، وترك الباقي نصاً
+        swapped=bool(real) and bool(short) and (mdy == len(short) or dmy == len(short))
+        and all(v.day <= 12 for v in real))
+
+
+def convert_text_dates(df, columns, file, order):
+    """يعيد (نسخة من الجدول بتواريخ حقيقية, {العمود: معلومات التحويل})"""
+    info = {}
+    for c in columns:
+        if c in df.columns and not pd.api.types.is_numeric_dtype(df[c]) \
+                and not pd.api.types.is_datetime64_any_dtype(df[c]):
+            x = read_text_dates(df[c].tolist(), (file.file_id, str(c)), order)
+            if x:
+                info[c] = x
+    if info:
+        df = df.copy()
+        for c, x in info.items():
+            df[c] = pd.Series(x["values"], index=df.index, dtype=object)
+    return df, info
+
+
+def show_text_date_notes(info, where):
+    for c, x in info.items():
+        msg = f"📅 «{c}» في {where}: حُوّل {x['done']:,} تاريخ مكتوب كنص"
+        if x["short"]:
+            msg += " (قُرئ: " + ("شهر/يوم/سنة" if x["month_first"] else "يوم/شهر/سنة") + ")"
+        if x["left"]:
+            msg += f"، وبقي {x['left']:,} كما هو لأنه غير مفهوم"
+        st.caption(msg)
+        if x["unsure"]:
+            st.warning(f"⚠️ «{c}» في {where}: كل الأرقام 12 أو أقل، فلا يمكن معرفة اليوم من الشهر. "
+                       "حدّد الترتيب من «ترتيب التواريخ النصية».")
+        if x["mixed"]:
+            st.warning(f"⚠️ «{c}» في {where}: فيه ترتيبان مختلطان (7/28 و28/7). "
+                       "التواريخ التي يومها 12 أو أقل تحتاج تدقيقاً.")
+        if x["swapped"]:
+            st.warning(f"⚠️ «{c}» في {where}: خليط من تواريخ حقيقية يومها كله 12 أو أقل وتواريخ نصية. "
+                       "غالباً قلب الإكسل اليوم والشهر في الحقيقية عند إدخالها. دقّقها مع الأصل.")
+
+
+def show_table(container, df, fmt_of=None):
     """عرض فقط: تحويل لنص لتجنب أخطاء Arrow مع الأعمدة المختلطة (لا يؤثر على ملف الإكسل)"""
     view = df.copy()
+    for i, c in enumerate(view.columns if fmt_of else []):
+        if view.dtypes.iloc[i] == object or pd.api.types.is_datetime64_any_dtype(view.dtypes.iloc[i]):
+            view[c] = view[c].astype(object).map(lambda v, f=fmt_of(c): render_date(v, f))
     for c in view.columns:
         if pd.api.types.is_datetime64_any_dtype(view[c]):
             view[c] = view[c].dt.strftime("%Y/%m/%d")
@@ -47,17 +216,18 @@ def add_file_columns(res, names_df, cols):
     return out
 
 
-def finish_excel(xls_bytes):
-    """التواريخ: سنة يسار، شهر وسط، يوم يمين + الورقة من اليمين لليسار"""
+def finish_excel(xls_bytes, fmt_of):
+    """تنسيق التواريخ حسب الاختيار (تبقى تواريخ حقيقية) + الورقة من اليمين لليسار"""
     from io import BytesIO
     from openpyxl import load_workbook
     wb = load_workbook(BytesIO(xls_bytes))
     for ws in wb.worksheets:
         ws.sheet_view.rightToLeft = True
+        fmts = [fmt_of(cell.value) for cell in ws[1]]
         for row in ws.iter_rows(min_row=2):
-            for cell in row:
+            for cell, fmt in zip(row, fmts):
                 if cell.is_date:
-                    cell.number_format = "yyyy/mm/dd"
+                    cell.number_format = fmt
     out = BytesIO()
     wb.save(out)
     return out.getvalue()
@@ -151,13 +321,31 @@ def names_section(prefix="", with_file_cols=False):
             if only2:
                 st.caption(f"ℹ️ موجودة في {label2} فقط: {'، '.join(map(str, only2))}")
 
+        text_order, info_f, info_1, info_2 = None, {}, {}, {}
+        if with_file_cols:
+            d1, d2, d3 = st.columns(3)
+            date_order = d1.selectbox("📅 طريقة عرض التاريخ:", list(DATE_ORDERS), key=k("date_fmt"),
+                                      help="للجدول وملف الإكسل. يمكن تغييرها بعد المطابقة بدون إعادتها.")
+            date_sep = d2.selectbox("➗ الفاصل:", list(DATE_SEPS), key=k("date_sep"),
+                                    disabled=date_order in (DATE_ORIGINAL, "السنة فقط"))
+            text_order = d3.selectbox("🔤 ترتيب التواريخ النصية في ملفاتك:",
+                                      [TEXT_AUTO, TEXT_MDY, TEXT_DMY], key=k("text_order"),
+                                      help="للتواريخ المكتوبة كنص فقط. تغييره يتطلب إعادة المطابقة.")
+            names_df, info_f = convert_text_dates(names_df, file_columns, file1, text_order)
+            db1, info_1 = convert_text_dates(db1, selected_columns, file2, text_order)
+            if two_db:
+                db2, info_2 = convert_text_dates(db2, selected_columns, file3, text_order)
+            show_text_date_notes(info_f, "ملف الأسماء")
+            show_text_date_notes(info_1, label1)
+            show_text_date_notes(info_2, label2)
+
         st.markdown("---")
         dual = bool(use_second_column and second_col_file and second_col_db
                     and (second_col_db2 or not two_db))
 
         sig = (file1.file_id, file2.file_id, file3.file_id if file3 else None, label1, label2,
                name_col_file, name_col_db, name_col_db2, dual, second_col_file, second_col_db,
-               second_col_db2, tuple(selected_columns), tuple(file_columns))
+               second_col_db2, tuple(selected_columns), tuple(file_columns), text_order)
 
         if st.button("🚀 بدء المطابقة", key=k("match_names_btn")):
             bar = st.progress(0.0, text="جاري المطابقة...")
@@ -190,10 +378,21 @@ def names_section(prefix="", with_file_cols=False):
                         res = add_file_columns(res, names_df, file_columns)
                     conf = com = None
                     xls = mc.to_excel_basic(res).getvalue()
-                if with_file_cols:
-                    xls = finish_excel(xls)
+                orig = {}
+                if with_file_cols:   # تنسيقات الأعمدة الأصلية لخيار «كما في ملفاتي الأصلية»
+                    f1, f2 = original_formats(file2, db1), original_formats(file3, db2) if two_db else {}
+                    f1 = {**{c: x["fmt"] for c, x in info_1.items()}, **f1}
+                    f2 = {**{c: x["fmt"] for c, x in info_2.items()}, **f2}
+                    orig = {**f2, **f1}
+                    orig.update({f"{c} - {label1}": f for c, f in f1.items()})
+                    orig.update({f"{c} - {label2}": f for c, f in f2.items()})
+                    ff = {**{c: x["fmt"] for c, x in info_f.items()}, **original_formats(file1, names_df)}
+                    pos = list(res.columns).index("الاسم الأصلي") + 1
+                    for c, shown in zip(file_columns, res.columns[pos:]):
+                        orig[shown] = ff.get(c, DEFAULT_DATE)
                 st.session_state[k("result")] = dict(res=res, conf=conf, com=com, xls=xls,
-                                                     dual=dual, two_db=two_db, sig=sig)
+                                                     dual=dual, two_db=two_db, sig=sig,
+                                                     orig=orig, ready={})
                 bar.empty()
             except Exception as e:
                 bar.empty()
@@ -216,18 +415,27 @@ def names_section(prefix="", with_file_cols=False):
                 legend += " &nbsp; 🟣 موجود في القاعدتين"
             st.markdown("💡 **ألوان الإكسل:** " + legend)
 
+            fmt_of, xls = None, r["xls"]
+            if with_file_cols:
+                chosen = build_format(date_order, DATE_SEPS[date_sep])
+                fmt_of = lambda c: chosen or r["orig"].get(c, DEFAULT_DATE)
+                if chosen not in r["ready"]:
+                    with st.spinner("جاري تنسيق التواريخ..."):
+                        r["ready"] = {chosen: finish_excel(r["xls"], fmt_of)}
+                xls = r["ready"][chosen]
+
             if r["two_db"]:
                 t1, t2, t3 = st.tabs([
                     "📋 النتائج",
                     f"🟣 تعارض بين القاعدتين ({len(r['conf']):,})",
                     f"👥 أسماء مشتركة بين القاعدتين ({len(r['com']):,})"])
-                show_table(t1, r["res"])
-                show_table(t2, r["conf"])
-                show_table(t3, r["com"])
+                show_table(t1, r["res"], fmt_of)
+                show_table(t2, r["conf"], fmt_of)
+                show_table(t3, r["com"], fmt_of)
             else:
-                show_table(st, r["res"])
+                show_table(st, r["res"], fmt_of)
 
-            st.download_button("⬇️ تحميل النتائج", r["xls"],
+            st.download_button("⬇️ تحميل النتائج", xls,
                                file_name="نتائج_المطابقة.xlsx",
                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                key=k("download"))
