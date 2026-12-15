@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 import matcher_core as mc
+import balanced as be
 
 st.set_page_config(page_title="مطابقة الأسماء", layout="wide")
 st.markdown("### 👨‍💻 برمجة: محمد عبدالجليل")
@@ -16,7 +17,7 @@ st.title("🔐 نظام مطابقة الأسماء")
 @st.cache_data(show_spinner="جاري قراءة الملف...")
 def load_excel(data: bytes, _name: str, sheet=0):
     from io import BytesIO
-    return pd.read_excel(BytesIO(data), sheet_name=sheet)
+    return pd.read_excel(BytesIO(data), sheet_name=sheet, dtype=object)
 
 
 @st.cache_data(show_spinner=False)
@@ -343,7 +344,14 @@ def names_section(prefix="", with_file_cols=False):
         dual = bool(use_second_column and second_col_file and second_col_db
                     and (second_col_db2 or not two_db))
 
-        sig = (file1.file_id, file2.file_id, file3.file_id if file3 else None, label1, label2,
+        engine=st.radio("محرك المطابقة", [be.PLUS,be.BASE,be.COMPARE],horizontal=True,key=k("engine"))
+        inline=False
+        if engine!=be.BASE:
+            inline=st.checkbox("عرض أقوى منافس بجانب النتيجة الرئيسية",key=k("inline"))
+            st.caption("ورقة تفاصيل المنافسين تُرفق تلقائياً عند وجود بدائل. في التعادل تعرض كل السجلات وتُترك بيانات الاختيار فارغة. اختر الآيبان ضمن الأعمدة المطلوبة.")
+            if engine==be.COMPARE:
+                st.info("المقارنة تشغّل المحرك الأصلي أيضاً وقد تستغرق وقتاً أطول. تشمل الفروق جميع الأعمدة المختارة.")
+        sig = (engine,inline,file1.file_id, file2.file_id, file3.file_id if file3 else None, label1, label2,
                name_col_file, name_col_db, name_col_db2, dual, second_col_file, second_col_db,
                second_col_db2, tuple(selected_columns), tuple(file_columns), text_order)
 
@@ -354,7 +362,32 @@ def names_section(prefix="", with_file_cols=False):
                 bar.progress(min(done / max(total, 1), 1.0), text=f"جاري المطابقة... {done:,} / {total:,}")
 
             try:
-                if two_db:
+                extras=[]
+                if names_df.empty:
+                    raise ValueError("ملف الأسماء فارغ")
+                if use_second_column and not dual:
+                    raise ValueError("اختر العمود الثاني في كل الملفات أو ألغِ تفعيله")
+                if engine!=be.BASE:
+                    dbs=[(label1,db1,name_col_db,second_col_db)]
+                    if two_db:
+                        dbs.append((label2,db2,name_col_db2,second_col_db2))
+                    res,rivals,conf=be.run(names_df,dbs,name_col_file,second_col_file,selected_columns,
+                        mc._sub_progress(cb,0,2) if engine==be.COMPARE else cb,inline)
+                    extras.append((be.OPTIONS,rivals))
+                    if two_db:
+                        com=mc.cross_database_names(db1,db2,name_col_db,name_col_db2,label1,label2,second_col_db,second_col_db2)
+                        extras.extend([("تعارض بين القاعدتين",conf),("أسماء مشتركة بين القاعدتين",com)])
+                    else:
+                        com=None
+                    if engine==be.COMPARE:
+                        old=be.original(names_df,dbs,name_col_file,second_col_file,selected_columns,mc._sub_progress(cb,1,2))
+                        delta=be.compare(old,res,selected_columns,label1)
+                        extras.extend([("مقارنة المحركين",delta),("نتائج الأصلي",old)])
+                    if file_columns:
+                        res=add_file_columns(res,names_df,file_columns)
+                    bar.progress(1.,text="تجهيز أوراق النتائج...")
+                    xls=be.export([("النتائج",res)]+extras)
+                elif two_db:
                     res, conf, com = mc.match_two_databases(
                         names_df, db1, db2, name_col_file, name_col_db, name_col_db2,
                         label1, label2,
@@ -387,12 +420,15 @@ def names_section(prefix="", with_file_cols=False):
                     orig.update({f"{c} - {label1}": f for c, f in f1.items()})
                     orig.update({f"{c} - {label2}": f for c, f in f2.items()})
                     ff = {**{c: x["fmt"] for c, x in info_f.items()}, **original_formats(file1, names_df)}
+                    for key,fmt in list(orig.items()):
+                        for pre in ("بيانات | ","قديم | ","مطور | ","المنافس | بيانات | "):
+                            orig[pre+str(key)]=fmt
                     pos = list(res.columns).index("الاسم الأصلي") + 1
                     for c, shown in zip(file_columns, res.columns[pos:]):
                         orig[shown] = ff.get(c, DEFAULT_DATE)
                 st.session_state[k("result")] = dict(res=res, conf=conf, com=com, xls=xls,
                                                      dual=dual, two_db=two_db, sig=sig,
-                                                     orig=orig, ready={})
+                                                     orig=orig, ready={}, extras=extras)
                 bar.empty()
             except Exception as e:
                 bar.empty()
@@ -406,15 +442,24 @@ def names_section(prefix="", with_file_cols=False):
             r = None
         if r:
             st.success("✅ تمت المطابقة بنجاح!")
-            stats = mc.summary(r["res"], r["dual"], r["two_db"])
-            for col, (key_, v) in zip(st.columns(len(stats)), stats.items()):
-                col.metric(key_, f"{v:,}")
-            legend = "🟢 تطابق الاثنين &nbsp; 🟡 تطابق واحد &nbsp; " if r["dual"] else ""
-            legend += "🟠 تحقق يدوي &nbsp; 🔵 مرشح قريب &nbsp; 🔴 لا تطابق"
-            if r["two_db"]:
-                legend += " &nbsp; 🟣 موجود في القاعدتين"
-            st.markdown("💡 **ألوان الإكسل:** " + legend)
-
+            if engine!=be.BASE:
+                stats={"عدد الصفوف":len(r["res"]),**r["res"][be.LEVEL].value_counts().to_dict()}
+                for metric,(key_,v) in zip(st.columns(len(stats)),stats.items()):
+                    metric.metric(key_,f"{v:,}")
+                st.caption("تشابه الاسم نسبة نصية. راجع كل ترشيح أو تعارض قبل استخدام البيانات. عدد المنافسين عند التعادل يشمل جميع الخيارات.")
+                for title,table in r["extras"]:
+                    if title=="مقارنة المحركين":
+                        st.write("نتيجة المقارنة",table["المقارنة"].value_counts().to_dict())
+            else:
+                stats = mc.summary(r["res"], r["dual"], r["two_db"])
+                for col, (key_, v) in zip(st.columns(len(stats)), stats.items()):
+                    col.metric(key_, f"{v:,}")
+                legend = "🟢 تطابق الاثنين &nbsp; 🟡 تطابق واحد &nbsp; " if r["dual"] else ""
+                legend += "🟠 تحقق يدوي &nbsp; 🔵 مرشح قريب &nbsp; 🔴 لا تطابق"
+                if r["two_db"]:
+                    legend += " &nbsp; 🟣 موجود في القاعدتين"
+                st.markdown("💡 **ألوان الإكسل:** " + legend)
+    
             fmt_of, xls = None, r["xls"]
             if with_file_cols:
                 chosen = build_format(date_order, DATE_SEPS[date_sep])
@@ -424,7 +469,23 @@ def names_section(prefix="", with_file_cols=False):
                         r["ready"] = {chosen: finish_excel(r["xls"], fmt_of)}
                 xls = r["ready"][chosen]
 
-            if r["two_db"]:
+            if engine!=be.BASE:
+                tables=[("النتائج",r["res"])]+r["extras"]
+                tabs=st.tabs([f"{t} ({len(d):,})" for t,d in tables])
+                for tab,(title,table) in zip(tabs,tables):
+                    if table.empty:
+                        tab.caption("لا توجد نتائج")
+                        continue
+                    if title=="النتائج":
+                        filt=tab.multiselect("تصفية الثقة للعرض فقط",table[be.LEVEL].unique(),key=k("levels"))
+                        if filt:
+                            table=table[table[be.LEVEL].isin(filt)]
+                    if title=="مقارنة المحركين" and tab.checkbox("الفروقات فقط",True,key=k("diff")):
+                        table=table[table["المقارنة"]!="نفس البيانات"]
+                    if len(table)>1000:
+                        tab.caption("معاينة أول 1000 صف من التحديد. التحميل يشمل جميع الصفوف.")
+                    show_table(tab,table.head(1000),fmt_of)
+            elif r["two_db"]:
                 t1, t2, t3 = st.tabs([
                     "📋 النتائج",
                     f"🟣 تعارض بين القاعدتين ({len(r['conf']):,})",
@@ -583,7 +644,18 @@ def added_section():
                              + (" (عدة دقائق في الملفات الكبيرة)" if full else ""),
                              value=True, key="add_near")
 
-    sig = (mode, src_old[0].file_id, src_old[1], src_new[0].file_id, src_new[1],
+    ids=(None,None)
+    if st.checkbox("استخدم معرفاً ثابتاً للموظف لتحديد المضاف والمحذوف",key="use_id"):
+        ai,bi=st.columns(2)
+        ia=ai.selectbox("المعرف في القديم",list(old.columns),key="oldid")
+        ib=bi.selectbox("المعرف في الجديد",list(new.columns),index=list(new.columns).index(ia) if ia in new else 0,key="newid")
+        ids=(ia,ib)
+        if any(df[c].astype("string").fillna("").str.strip().eq("").any() for df,c in ((old,ia),(new,ib))):
+            st.warning("توجد معرفات فارغة. أكملها أو ألغِ استخدام المعرف لتجنب فروق وهمية.")
+            return
+    st.caption("بدون معرّف تتم المقارنة بالاسم. عند تكرار المفتاح يكون رقم الصف الزائد تقديرياً. تغييرات الحقول تُفحص للمفاتيح الفريدة في الشهرين فقط.")
+    fields=st.multiselect("حقول تدقيق التغييرات مثل الآيبان والمدرسة والراتب", [x for x in old if x in new and x not in ids],key="changes")
+    sig = (ids,tuple(fields),mode, src_old[0].file_id, src_old[1], src_new[0].file_id, src_new[1],
            col_old, col_new, check_near, full)
 
     if st.button("🚀 استخراج المضاف", key="add_btn"):
@@ -594,7 +666,7 @@ def added_section():
 
         try:
             fn = mc.monthly_audit if full else mc.extract_added
-            sheets, stats = fn(old, new, col_old, col_new, "القديم", "الجديد", check_near, cb)
+            sheets, stats = fn(old, new, col_old, col_new, "القديم", "الجديد", check_near, cb,ids,[(x,x) for x in fields])
             bar.progress(1.0, text="جاري تجهيز ملف الإكسل...")
             xls = mc.to_excel_sheets(sheets).getvalue()
             st.session_state["add_result"] = dict(sheets=sheets, stats=stats, xls=xls, sig=sig, full=full)
