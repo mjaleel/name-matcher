@@ -224,7 +224,7 @@ class _Index:
                 for c, _, _ in process.extract(" ".join(qw[:k]), self.names, scorer=fuzz.ratio,
                                                limit=12, score_cutoff=70):
                     pool.add(c)
-        return pool
+        return sorted(pool)
 
     def find(self, n):
         """
