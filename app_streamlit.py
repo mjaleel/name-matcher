@@ -14,9 +14,26 @@ st.markdown("### 👨‍💻 برمجة: محمد عبدالجليل")
 st.title("🔐 نظام مطابقة الأسماء")
 
 
+def keep_long_numbers():
+    """رقم بطاقة في خلية منسّقة كتاريخ: openpyxl يستبدله بخطأ فيضيع الرقم. نعيد الرقم نفسه"""
+    from openpyxl.worksheet import _reader
+    old = getattr(_reader, "from_excel", None)
+    if old is None or getattr(old, "keeps_numbers", False):
+        return
+
+    def from_excel(value, *args, **kwargs):
+        try:
+            return old(value, *args, **kwargs)
+        except (OverflowError, ValueError):
+            return value
+    from_excel.keeps_numbers = True
+    _reader.from_excel = from_excel
+
+
 @st.cache_data(show_spinner="جاري قراءة الملف...")
 def load_excel(data: bytes, _name: str, sheet=0):
     from io import BytesIO
+    keep_long_numbers()
     return pd.read_excel(BytesIO(data), sheet_name=sheet, dtype=object)
 
 
@@ -334,6 +351,10 @@ def show_table(container, df, fmt_of=None):
     for c in view.columns:
         if pd.api.types.is_datetime64_any_dtype(view[c]):
             view[c] = view[c].dt.strftime("%Y/%m/%d")
+    for i, c in enumerate(view.columns):    # 197379622563.0 ← 197379622563
+        if view.dtypes.iloc[i] == object or pd.api.types.is_float_dtype(view.dtypes.iloc[i]):
+            view[c] = pd.Series([int(v) if isinstance(v, float) and v.is_integer() else v for v in view[c]],
+                                index=view.index, dtype=object)
     view = view.astype(str).replace({"nan": "", "None": "", "NaT": ""})
     try:
         container.dataframe(view, width="stretch")
