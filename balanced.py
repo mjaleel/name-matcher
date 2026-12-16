@@ -5,6 +5,8 @@ import re
 import pandas as pd
 import matcher_core as m
 
+VERSION='3.5'   # يجب أن يطابق VERSION في app_streamlit.py و matcher_core.py
+
 OK='✅ تطابق كامل'
 STRONG='🟡 ترشيح قوي'
 CHECK='⚠️ مراجعة'
