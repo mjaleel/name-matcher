@@ -100,10 +100,20 @@ _HIDDEN = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _TEXT_DATE = re.compile(r"(\d{1,4})\s*([/\\.-])\s*(\d{1,2})\s*\2\s*(\d{1,4})(?:\s+0?0:00(?::00)?)?")
 
 
-def split_text_date(v):
+# مع «تصحيح التواريخ»: حرف L أو | مكان الشرطة المائلة، أو فاصلان مختلفان، مثل 23L7L2018 و8 l3l 1998
+_SEP = r"(?:\s*([/\\.,،|lLI-])\s*|\s+)"
+_LOOSE_DATE = re.compile(r"(\d{1,4})" + _SEP + r"(\d{1,2})" + _SEP + r"(\d{1,4})(?:\s+0?0:00(?::00)?)?")
+
+
+def split_text_date(v, loose=False):
     """(الجزء الأول, الثاني, الثالث, الفاصل) أو None. السنة أربعة أرقام حصراً"""
     if not isinstance(v, str):
         return None
+    if loose and split_text_date(v) is None:
+        m = _LOOSE_DATE.fullmatch(_HIDDEN.sub("", v).translate(_DIGITS).strip())
+        if not m:
+            return None
+        return split_text_date(f"{m[1]}/{m[3]}/{m[5]}")
     m = _TEXT_DATE.fullmatch(_HIDDEN.sub("", v).translate(_DIGITS).strip())
     if not m or (len(m[1]) == 4) == (len(m[4]) == 4) or len(m[1]) == 3 or len(m[4]) == 3:
         return None
@@ -124,43 +134,107 @@ def to_date(parts, month_first):
         return None
 
 
+MIN_PROOF = 3                          # أقل عدد تواريخ من كل نوع قبل تصحيح المقلوب تلقائياً
+FIX_SWAP = "🔄 قُلب اليوم والشهر"
+FIX_SEP = "✏️ فاصل خاطئ"
+FIX_YEAR = "⚠️ سنة فقط - أكمل اليوم والشهر"
+FIX_ODD = "⚠️ سنة غير معقولة - راجع"
+FIX_LEFT = "⚠️ غير مفهوم - صحّحه يدوياً"
+
+
+def typed_year(v):
+    """من كتب 2006 في خلية تاريخ يحفظها الإكسل 1905/06/28. يعيد 2006 أو None"""
+    if isinstance(v, date) and v.year == 1905:
+        n = (date(v.year, v.month, v.day) - date(1899, 12, 30)).days
+        return n if 1950 <= n <= 2100 else None
+    return None
+
+
+def day_text(v):
+    return f"{v.year}/{v.month:02d}/{v.day:02d}" if isinstance(v, date) else str(v)
+
+
 @st.cache_data(show_spinner=False)
-def read_text_dates(_values, key, order):
-    """يحوّل عموداً فيه تواريخ نصية. key لتمييز العمود في الذاكرة. يعيد None إن لم يكن عمود تواريخ"""
+def file_order(_df, key):
+    """ترتيب التواريخ النصية في الملف كله: True شهر أولاً، False يوم أولاً، None لا دليل.
+    يُستعمل لعمود كل أرقامه 12 أو أقل، فمن كتب 28/7 في عمود يكتب بنفس الترتيب في غيره"""
+    mdy = dmy = 0
+    for i in range(_df.shape[1]):
+        for v in _df.iloc[:, i]:
+            if isinstance(v, str) and 8 <= len(v) <= 24:
+                x = split_text_date(v, True)
+                if x and x[0] <= 31:
+                    mdy += x[1] > 12
+                    dmy += x[0] > 12
+    return None if mdy == dmy else mdy > dmy
+
+
+@st.cache_data(show_spinner=False)
+def read_text_dates(_values, key, order, fix=False, hint=None):
+    """يحوّل عموداً فيه تواريخ نصية، ومع fix يصحح أخطاءه.
+    key لتمييز العمود في الذاكرة. يعيد None إن لم يكن عمود تواريخ أو لا شيء فيه للتحويل"""
     filled = [v for v in _values if not pd.isna(v) and str(v).strip()]
     real = [v for v in filled if isinstance(v, date)]
-    parsed = [x for x in map(split_text_date, filled) if x]
-    if not parsed or (len(parsed) + len(real)) * 2 < len(filled):
+    good = [v for v in real if typed_year(v) is None]
+    parsed = [x for x in (split_text_date(v, fix) for v in filled) if x]
+    if (len(parsed) + len(real)) * 2 < len(filled) or not (parsed or (fix and real)):
         return None
     short = [x for x in parsed if x[0] <= 31]
     mdy = sum(x[1] > 12 for x in short)
     dmy = sum(x[0] > 12 for x in short)
-    month_first = order == TEXT_MDY or (order == TEXT_AUTO and mdy >= dmy)
-    out, done = [], 0
-    for v in _values:
-        x = split_text_date(v)
-        d = to_date(x, month_first) if x else None
-        done += d is not None
-        out.append(v if d is None else d)
-    sep = parsed[0][3]
+    # الدليل: العمود نفسه، ثم بقية الملف، ثم يوم/شهر مع تحذير
+    auto = mdy > dmy if mdy != dmy else bool(hint)
+    month_first = order == TEXT_MDY or (order == TEXT_AUTO and auto)
+    # إكسل حوّل ما فهمه (اليوم ≤ 12) بعد قلب اليوم والشهر، وترك الباقي نصاً
+    swapped = bool(good) and bool(short) and (mdy == len(short) or dmy == len(short)) \
+        and all(v.day <= 12 for v in good)
+    proven = swapped and len(short) >= MIN_PROOF and len(good) >= MIN_PROOF
+    out, done, left, log = [], 0, 0, []
+    limit = date.today().year + 1
+    for i, v in enumerate(_values):
+        new, kind = v, None
+        if isinstance(v, str) and v.strip():
+            x = split_text_date(v, fix)
+            d = to_date(x, month_first) if x else None
+            if d is None:
+                left += 1
+                kind = FIX_LEFT
+            else:
+                done += 1
+                new = d
+                kind = FIX_SEP if split_text_date(v) is None else None
+        elif isinstance(v, date) and not pd.isna(v) and fix:
+            if typed_year(v):
+                new, kind = typed_year(v), FIX_YEAR
+            elif proven and v.day != v.month:
+                new, kind = v.replace(month=v.day, day=v.month), FIX_SWAP
+        elif not pd.isna(v) and not isinstance(v, (str, date)):
+            left += 1
+            kind = FIX_LEFT
+        if isinstance(new, date) and not pd.isna(new) and new.year > limit:
+            kind = FIX_ODD
+        out.append(new)
+        if fix and kind:
+            log.append((i, day_text(v), "" if kind == FIX_LEFT else day_text(new), kind))
+    if not parsed and not log:
+        return None
+    sep = parsed[0][3] if parsed else "/"
     parts = ("yyyy", "m", "d") if not short else ("m", "d", "yyyy") if month_first else ("d", "m", "yyyy")
     return dict(
-        values=out, done=done, left=len(filled) - len(real) - done, month_first=month_first,
+        values=out, done=done, left=left, month_first=month_first,
         short=bool(short), fmt=f"\\{sep}".join(parts),
-        unsure=order == TEXT_AUTO and bool(short) and not mdy and not dmy,
-        mixed=bool(mdy and dmy),
-        # إكسل حوّل ما فهمه (اليوم ≤ 12) بعد قلب اليوم والشهر، وترك الباقي نصاً
-        swapped=bool(real) and bool(short) and (mdy == len(short) or dmy == len(short))
-        and all(v.day <= 12 for v in real))
+        unsure=order == TEXT_AUTO and bool(short) and not mdy and not dmy and hint is None,
+        mixed=bool(mdy and dmy), swapped=swapped, proven=proven, log=log)
 
 
-def convert_text_dates(df, columns, file, order):
+def convert_text_dates(df, columns, file, order, fix=False):
     """يعيد (نسخة من الجدول بتواريخ حقيقية, {العمود: معلومات التحويل})"""
     info = {}
+    hint = file_order(df, file.file_id) if columns else None
     for c in columns:
         if c in df.columns and not pd.api.types.is_numeric_dtype(df[c]) \
                 and not pd.api.types.is_datetime64_any_dtype(df[c]):
-            x = read_text_dates(df[c].tolist(), (file.file_id, str(c)), order)
+            x = read_text_dates(df[c].tolist(), (file.file_id, str(c)), order, fix, hint)
             if x:
                 info[c] = x
     if info:
@@ -170,23 +244,85 @@ def convert_text_dates(df, columns, file, order):
     return df, info
 
 
-def show_text_date_notes(info, where):
+def fix_report(parts):
+    """جدول كل خلية صُححت أو تحتاج مراجعة. parts = [(اسم الملف, الجدول, عمود الاسم, info)]"""
+    return pd.DataFrame(
+        [{"الملف": where, "العمود": str(c), "رقم الصف": i + 2, "الاسم": df[name_col].iat[i],
+          "قبل": old, "بعد": new, "التصحيح": kind}
+         for where, df, name_col, info in parts for c, x in info.items() for i, old, new, kind in x["log"]],
+        columns=["الملف", "العمود", "رقم الصف", "الاسم", "قبل", "بعد", "التصحيح"])
+
+
+# ============ حذف صفوف قبل المطابقة (مثل العقود) ============
+
+NO_COL = "— بدون حذف —"
+BLANK = "(فارغ)"
+
+
+def group_keys(series):
+    """قيمة كل خلية بعد التطبيع: «ملاك » و«ملاك» قيمة واحدة"""
+    keys = {v: mc.normalize_name(v) for v in series.dropna().unique()}
+    return series.map(lambda v: keys.get(v, "") if not pd.isna(v) else "")
+
+
+@st.cache_data(show_spinner=False)
+def contract_column(_df, key):
+    """عمود نوع التعيين إن وُجد: قيمه قليلة وفيها «عقد»"""
+    for i, c in enumerate(_df.columns):
+        values = _df.iloc[:, i].dropna().unique()
+        if len(values) <= 20 and any("عقد" in mc.normalize_name(v).split() or "عقود" in mc.normalize_name(v)
+                                     for v in values):
+            return i
+    return None
+
+
+def choose_rows(box, df, file, where, key):
+    """يعيد قائمة (True لكل صف يُحذف, اسم العمود) أو None"""
+    auto = contract_column(df, file.file_id)
+    cols = [NO_COL] + df.columns.tolist()
+    # المفتاح يتبع الملف: عند رفع ملف آخر يُعاد اكتشاف العمود
+    col = box.selectbox(f"العمود في {where}:", cols, index=0 if auto is None else auto + 1,
+                        key=f"{key}_col_{file.file_id}")
+    if col == NO_COL:
+        return None
+    keys = group_keys(df[col])
+    counts = keys.value_counts()
+    if len(counts) > 50:
+        box.caption("⚠️ قيم هذا العمود كثيرة. اختر عموداً مثل «ملاك / عقد».")
+        return None
+    names = {"": BLANK}
+    for k_, v in zip(keys, df[col]):
+        names.setdefault(k_, str(v).strip())
+    drop = box.multiselect("احذف الصفوف التي قيمتها:", counts.index.tolist(),
+                           format_func=lambda x: f"{names[x]} ({counts[x]:,})",
+                           key=f"{key}_val_{file.file_id}_{col}")
+    if not drop:
+        return None
+    mask = keys.isin(drop)
+    box.caption(f"🧹 يُحذف {int(mask.sum()):,} ويبقى {int((~mask).sum()):,}")
+    return mask, col
+
+
+def show_text_date_notes(info, where, fix=False):
     for c, x in info.items():
         msg = f"📅 «{c}» في {where}: حُوّل {x['done']:,} تاريخ مكتوب كنص"
         if x["short"]:
             msg += " (قُرئ: " + ("شهر/يوم/سنة" if x["month_first"] else "يوم/شهر/سنة") + ")"
         if x["left"]:
             msg += f"، وبقي {x['left']:,} كما هو لأنه غير مفهوم"
-        st.caption(msg)
+        if x["done"]:
+            st.caption(msg)
         if x["unsure"]:
-            st.warning(f"⚠️ «{c}» في {where}: كل الأرقام 12 أو أقل، فلا يمكن معرفة اليوم من الشهر. "
+            st.warning(f"⚠️ «{c}» في {where}: كل الأرقام 12 أو أقل، فلا يمكن معرفة اليوم من الشهر، فقُرئ يوم/شهر/سنة. "
                        "حدّد الترتيب من «ترتيب التواريخ النصية».")
         if x["mixed"]:
             st.warning(f"⚠️ «{c}» في {where}: فيه ترتيبان مختلطان (7/28 و28/7). "
                        "التواريخ التي يومها 12 أو أقل تحتاج تدقيقاً.")
-        if x["swapped"]:
+        if x["swapped"] and not (fix and x["proven"]):
             st.warning(f"⚠️ «{c}» في {where}: خليط من تواريخ حقيقية يومها كله 12 أو أقل وتواريخ نصية. "
-                       "غالباً قلب الإكسل اليوم والشهر في الحقيقية عند إدخالها. دقّقها مع الأصل.")
+                       "غالباً قلب الإكسل اليوم والشهر في الحقيقية عند إدخالها. "
+                       + ("شغّل «تصحيح التواريخ» لإعادتها." if x["proven"] else
+                          "عددها قليل لا يكفي للتصحيح التلقائي، فدقّقها مع الأصل."))
 
 
 def show_table(container, df, fmt_of=None):
@@ -217,7 +353,7 @@ def add_file_columns(res, names_df, cols):
     return out
 
 
-def finish_excel(xls_bytes, fmt_of):
+def finish_excel(xls_bytes, fmt_of, reports=()):
     """تنسيق التواريخ حسب الاختيار (تبقى تواريخ حقيقية) + الورقة من اليمين لليسار"""
     from io import BytesIO
     from openpyxl import load_workbook
@@ -229,6 +365,21 @@ def finish_excel(xls_bytes, fmt_of):
             for cell, fmt in zip(row, fmts):
                 if cell.is_date:
                     cell.number_format = fmt
+    for title, report in reports:
+        if report is None or report.empty:
+            continue
+        ws = wb.create_sheet(title)
+        ws.sheet_view.rightToLeft = True
+        ws.freeze_panes = "A2"
+        ws.append(list(report.columns))
+        for row in report.itertuples(index=False, name=None):
+            ws.append(["" if pd.isna(v) else v for v in row])
+            fill = mc.ORANGE if "⚠️" in str(row[-1]) else mc.YELLOW
+            for cell in ws[ws.max_row]:
+                cell.fill = fill
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+        mc._autofit(ws)
     out = BytesIO()
     wb.save(out)
     return out.getvalue()
@@ -323,6 +474,13 @@ def names_section(prefix="", with_file_cols=False):
                 st.caption(f"ℹ️ موجودة في {label2} فقط: {'، '.join(map(str, only2))}")
 
         text_order, info_f, info_1, info_2 = None, {}, {}, {}
+        fix_dates, date_log, dropped, drop_sig = False, None, None, None
+        masks = {}
+        if with_file_cols and st.toggle("🧹 حذف صفوف قبل المطابقة (مثل العقود)", key=k("drop_rows"),
+                                        help="لا يغيّر ملفاتك الأصلية. الصفوف المحذوفة تُرفق في ورقة مستقلة للمراجعة."):
+            sources = [("ملف الأسماء", names_df, file1), (label1, db1, file2)] + ([(label2, db2, file3)] if two_db else [])
+            for i, (box, (where, df, f)) in enumerate(zip(st.columns(len(sources)), sources)):
+                masks[i] = choose_rows(box, df, f, where, k(f"drop{i}"))
         if with_file_cols:
             d1, d2, d3 = st.columns(3)
             date_order = d1.selectbox("📅 طريقة عرض التاريخ:", list(DATE_ORDERS), key=k("date_fmt"),
@@ -332,13 +490,55 @@ def names_section(prefix="", with_file_cols=False):
             text_order = d3.selectbox("🔤 ترتيب التواريخ النصية في ملفاتك:",
                                       [TEXT_AUTO, TEXT_MDY, TEXT_DMY], key=k("text_order"),
                                       help="للتواريخ المكتوبة كنص فقط. تغييره يتطلب إعادة المطابقة.")
-            names_df, info_f = convert_text_dates(names_df, file_columns, file1, text_order)
-            db1, info_1 = convert_text_dates(db1, selected_columns, file2, text_order)
+            fix_dates = st.toggle(
+                "🛠️ تصحيح التواريخ", key=k("fix_dates"),
+                help="يعيد التواريخ التي قلب الإكسل يومها وشهرها (عند وجود دليل كافٍ في العمود)، "
+                     "ويفهم الفاصل الخاطئ مثل 23L7L2018، ويكشف السنة المكتوبة وحدها والسنة غير المعقولة. "
+                     "يعمل على الأعمدة المختارة، ولا يغيّر ملفاتك الأصلية.")
+            names_df, info_f = convert_text_dates(names_df, file_columns, file1, text_order, fix_dates)
+            db1, info_1 = convert_text_dates(db1, selected_columns, file2, text_order, fix_dates)
             if two_db:
-                db2, info_2 = convert_text_dates(db2, selected_columns, file3, text_order)
-            show_text_date_notes(info_f, "ملف الأسماء")
-            show_text_date_notes(info_1, label1)
-            show_text_date_notes(info_2, label2)
+                db2, info_2 = convert_text_dates(db2, selected_columns, file3, text_order, fix_dates)
+            show_text_date_notes(info_f, "ملف الأسماء", fix_dates)
+            show_text_date_notes(info_1, label1, fix_dates)
+            show_text_date_notes(info_2, label2, fix_dates)
+            if fix_dates:
+                date_log = fix_report([("ملف الأسماء", names_df, name_col_file, info_f),
+                                       (label1, db1, name_col_db, info_1)]
+                                      + ([(label2, db2, name_col_db2, info_2)] if two_db else []))
+
+            # الحذف بعد تصحيح التواريخ: الصفوف المحذوفة تفيد كدليل على ترتيب التاريخ. الفهرس يبقى ليدل على رقم الصف
+            lost = []
+            for i, choice in masks.items():
+                if choice is None:
+                    continue
+                mask, col = choice
+                where, df, name_col = [("ملف الأسماء", names_df, name_col_file), (label1, db1, name_col_db),
+                                       (label2, db2, name_col_db2)][i]
+                gone = df[mask]
+                lost.append(pd.DataFrame({"الملف": where, "رقم الصف": gone.index + 2,
+                                          "الاسم": gone[name_col].values, "العمود": str(col),
+                                          "القيمة": gone[col].values}))
+                if date_log is not None:
+                    date_log = date_log[~((date_log["الملف"] == where)
+                                          & date_log["رقم الصف"].isin(gone.index + 2))]
+                if i == 0:
+                    names_df = df[~mask]
+                elif i == 1:
+                    db1 = df[~mask]
+                else:
+                    db2 = df[~mask]
+            if lost:
+                dropped = pd.concat(lost, ignore_index=True)
+                drop_sig = tuple(zip(dropped["الملف"], dropped["رقم الصف"]))
+            if date_log is not None:
+                if date_log.empty:
+                    st.caption("🛠️ لا توجد أخطاء تواريخ في الأعمدة المختارة.")
+                else:
+                    counts = date_log["التصحيح"].value_counts()
+                    with st.expander("🛠️ نتيجة التصحيح: " + "، ".join(f"{t} ({n:,})" for t, n in counts.items())):
+                        st.caption("راجعها قبل المطابقة. تُرفق كاملة في ورقة «تصحيح التواريخ» داخل ملف التحميل.")
+                        show_table(st, date_log.head(1000))
 
         st.markdown("---")
         dual = bool(use_second_column and second_col_file and second_col_db
@@ -353,7 +553,7 @@ def names_section(prefix="", with_file_cols=False):
                 st.info("المقارنة تشغّل المحرك الأصلي أيضاً وقد تستغرق وقتاً أطول. تشمل الفروق جميع الأعمدة المختارة.")
         sig = (engine,inline,file1.file_id, file2.file_id, file3.file_id if file3 else None, label1, label2,
                name_col_file, name_col_db, name_col_db2, dual, second_col_file, second_col_db,
-               second_col_db2, tuple(selected_columns), tuple(file_columns), text_order)
+               second_col_db2, tuple(selected_columns), tuple(file_columns), text_order, fix_dates, drop_sig)
 
         if st.button("🚀 بدء المطابقة", key=k("match_names_btn")):
             bar = st.progress(0.0, text="جاري المطابقة...")
@@ -364,7 +564,9 @@ def names_section(prefix="", with_file_cols=False):
             try:
                 extras=[]
                 if names_df.empty:
-                    raise ValueError("ملف الأسماء فارغ")
+                    raise ValueError("ملف الأسماء فارغ" if dropped is None else "لم يبقَ أي صف في ملف الأسماء بعد الحذف")
+                if db1.empty or (two_db and db2.empty):
+                    raise ValueError("لم يبقَ أي صف في إحدى القاعدتين")
                 if use_second_column and not dual:
                     raise ValueError("اختر العمود الثاني في كل الملفات أو ألغِ تفعيله")
                 if engine!=be.BASE:
@@ -466,7 +668,8 @@ def names_section(prefix="", with_file_cols=False):
                 fmt_of = lambda c: chosen or r["orig"].get(c, DEFAULT_DATE)
                 if chosen not in r["ready"]:
                     with st.spinner("جاري تنسيق التواريخ..."):
-                        r["ready"] = {chosen: finish_excel(r["xls"], fmt_of)}
+                        r["ready"] = {chosen: finish_excel(r["xls"], fmt_of, [
+                            ("تصحيح التواريخ", date_log), ("الصفوف المحذوفة", dropped)])}
                 xls = r["ready"][chosen]
 
             if engine!=be.BASE:
