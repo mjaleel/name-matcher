@@ -13,6 +13,13 @@ st.set_page_config(page_title="مطابقة الأسماء", layout="wide")
 st.markdown("### 👨‍💻 برمجة: محمد عبدالجليل")
 st.title("🔐 نظام مطابقة الأسماء")
 
+VERSION = "3.5"
+st.caption(f"الإصدار {VERSION}")
+_old = [f"{n} ({getattr(mod, 'VERSION', 'أقدم من 3.5')})"
+        for n, mod in (("matcher_core.py", mc), ("balanced.py", be)) if getattr(mod, "VERSION", None) != VERSION]
+if _old:
+    st.error(f"❌ ملفات من إصدار مختلف: {'، '.join(_old)}. ارفع الملفات الثلاثة معاً من نفس الحزمة ثم اضغط Reboot app.")
+
 
 def keep_long_numbers():
     """رقم بطاقة في خلية منسّقة كتاريخ: openpyxl يستبدله بخطأ فيضيع الرقم. نعيد الرقم نفسه"""
@@ -407,6 +414,8 @@ def finish_excel(xls_bytes, fmt_of, reports=()):
             for cell, fmt in zip(row, fmts):
                 if cell.is_date:
                     cell.number_format = fmt
+                elif isinstance(cell.value, (int, float)) and abs(cell.value) >= 1e9 and cell.value % 1 == 0:
+                    cell.number_format = "0"      # رقم بطاقة أو حساب: كاملاً بدل 1.98E+11
     for title, report in reports:
         if report is None or report.empty:
             continue
