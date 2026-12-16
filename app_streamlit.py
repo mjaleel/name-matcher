@@ -362,10 +362,31 @@ def show_table(container, df, fmt_of=None):
         container.dataframe(view, use_container_width=True)
 
 
+def lead_columns(df):
+    """الاسم الأصلي، ثم الاسم المطابق، ثم نسبة تشابه الاسم (اسم عمودها يختلف بين المحركين)"""
+    return [c for c in ("الاسم الأصلي", "الاسم المطابق", "تشابه الاسم", "نسبة التطابق", "نسبة تطابق الاسم")
+            if c in df.columns]
+
+
+def names_first(df):
+    """الاسم المطابق والنسبة بجانب الاسم الأصلي مباشرة"""
+    if df is None or "الاسم الأصلي" not in df.columns:
+        return df
+    lead = lead_columns(df)
+    pos = list(df.columns).index("الاسم الأصلي")
+    before = [c for c in df.columns[:pos] if c not in lead]
+    return df[before + lead + [c for c in df.columns[pos:] if c not in lead]]
+
+
+def file_columns_pos(df):
+    """موضع أعمدة ملف الأسماء: بعد الاسمين والنسبة"""
+    return list(df.columns).index(lead_columns(df)[-1]) + 1
+
+
 def add_file_columns(res, names_df, cols):
-    """إدراج أعمدة ملف الأسماء بعد «الاسم الأصلي» (صفوف النتائج بنفس ترتيب ملف الأسماء)"""
+    """إدراج أعمدة ملف الأسماء بعد الاسمين والنسبة (صفوف النتائج بنفس ترتيب ملف الأسماء)"""
     out = res.copy()
-    pos = list(out.columns).index("الاسم الأصلي") + 1
+    pos = file_columns_pos(out)
     for i, c in enumerate(cols):
         name = c if c not in out.columns else f"{c} (ملف الأسماء)"
         while name in out.columns:
@@ -606,9 +627,11 @@ def names_section(prefix="", with_file_cols=False):
                         old=be.original(names_df,dbs,name_col_file,second_col_file,selected_columns,mc._sub_progress(cb,1,2))
                         delta=be.compare(old,res,selected_columns,label1)
                         extras.extend([("مقارنة المحركين",delta),("نتائج الأصلي",old)])
+                    res = names_first(res)
                     if file_columns:
                         res=add_file_columns(res,names_df,file_columns)
                     bar.progress(1.,text="تجهيز أوراق النتائج...")
+                    extras=[(t,names_first(d)) for t,d in extras]
                     xls=be.export([("النتائج",res)]+extras)
                 elif two_db:
                     res, conf, com = mc.match_two_databases(
@@ -616,6 +639,7 @@ def names_section(prefix="", with_file_cols=False):
                         label1, label2,
                         second_col_file if dual else None, second_col_db if dual else None,
                         second_col_db2 if dual else None, selected_columns, cb)
+                    res = names_first(res)
                     if file_columns:
                         res = add_file_columns(res, names_df, file_columns)
                     bar.progress(1.0, text="جاري تجهيز ملف الإكسل...")
@@ -623,6 +647,7 @@ def names_section(prefix="", with_file_cols=False):
                 elif dual:
                     res = mc.match_names_dual(names_df, db1, name_col_file, name_col_db,
                                               second_col_file, second_col_db, selected_columns, cb)
+                    res = names_first(res)
                     if file_columns:
                         res = add_file_columns(res, names_df, file_columns)
                     conf = com = None
@@ -630,6 +655,7 @@ def names_section(prefix="", with_file_cols=False):
                 else:
                     res = mc.match_names(names_df, db1, name_col_file, name_col_db,
                                          selected_columns, cb)
+                    res = names_first(res)
                     if file_columns:
                         res = add_file_columns(res, names_df, file_columns)
                     conf = com = None
@@ -646,7 +672,7 @@ def names_section(prefix="", with_file_cols=False):
                     for key,fmt in list(orig.items()):
                         for pre in ("بيانات | ","قديم | ","مطور | ","المنافس | بيانات | "):
                             orig[pre+str(key)]=fmt
-                    pos = list(res.columns).index("الاسم الأصلي") + 1
+                    pos = file_columns_pos(res)
                     for c, shown in zip(file_columns, res.columns[pos:]):
                         orig[shown] = ff.get(c, DEFAULT_DATE)
                 st.session_state[k("result")] = dict(res=res, conf=conf, com=com, xls=xls,
