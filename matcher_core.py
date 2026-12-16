@@ -26,6 +26,8 @@ import pandas as pd
 from openpyxl.styles import PatternFill
 from rapidfuzz import fuzz, process
 
+VERSION = "3.5"   # يجب أن يطابق VERSION في app_streamlit.py و balanced.py
+
 # ============ التطبيع ============
 
 _NOISE = re.compile(r'[ـً-ٰٟ]')          # كشيدة وتشكيل
