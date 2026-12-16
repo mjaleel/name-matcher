@@ -172,7 +172,7 @@ def run(query, databases, col, school_col, fields, cb=None, inline=False):
     groups=defaultdict(list)
     for label,df,nc,sc in databases:
         needed=list(dict.fromkeys([nc]+([sc] if sc is not None else [])+[x for x in fields if x in df]))
-        for i,vals in enumerate(df[needed].itertuples(index=False,name=None),2):
+        for i,vals in zip((x+2 for x in df.index),df[needed].itertuples(index=False,name=None)):  # الفهرس يحفظ رقم الصف الأصلي بعد حذف صفوف
             data=dict(zip(needed,vals))
             n=norm(data[nc])
             if n:
@@ -187,9 +187,9 @@ def run(query, databases, col, school_col, fields, cb=None, inline=False):
                 out.append((c,*match))
         return out
     main,others,conf=[],[],[]
-    for i,raw in enumerate(query[col].tolist(),2):
+    for at,(i,raw) in enumerate(zip((x+2 for x in query.index),query[col].tolist())):
         n=norm(raw)
-        sch=query[school_col].iat[i-2] if school_col is not None else ''
+        sch=query[school_col].iat[at] if school_col is not None else ''
         ranked=[]
         for c,score,kind,reason in lookup(n) if n else ():
             for label,j,name,s,vals in groups[c]:
@@ -261,7 +261,7 @@ def run(query, databases, col, school_col, fields, cb=None, inline=False):
             for _,r,_,_ in ranked:
                 conf.append({ROW:i,'الاسم الأصلي':raw,**r})
         main.append(out)
-        m._tick(cb,i-1,len(query))
+        m._tick(cb,at+1,len(query))
     fixed=[ROW,'الاسم الأصلي',LEVEL,NOTE,MULTI,SRC,DBROW,NAME,SCORE]+['بيانات | '+str(x) for x in fields]
     df=pd.DataFrame(main)
     return df.reindex(columns=fixed+[x for x in df if x not in fixed],fill_value=''),pd.DataFrame(others),pd.DataFrame(conf)
