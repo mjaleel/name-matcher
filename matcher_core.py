@@ -667,8 +667,16 @@ PURPLE = PatternFill(start_color="E1BEE7", end_color="E1BEE7", fill_type="solid"
 BLUE = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")   # ❔ مرشح قريب
 
 
+def _long_number(v):
+    """رقم صحيح طويل (بطاقة، حساب): الإكسل يعرضه 1.97E+11 ما لم يُحدد تنسيقه"""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) >= 1e9 and v == v // 1
+
+
 def _autofit(ws):
     for column in ws.columns:
+        for cell in column:
+            if _long_number(cell.value):
+                cell.number_format = "0"
         max_length = max(len(str(cell.value)) if cell.value else 0 for cell in column)
         ws.column_dimensions[column[0].column_letter].width = min(max_length + 2, 60)
 
